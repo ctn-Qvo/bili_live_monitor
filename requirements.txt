@@ -1,0 +1,15 @@
+aiohttp>=3.13.0
+requests>=2.32.5
+rookie-cookies>=0.6.0
+pycryptodome>=3.23.0
+Pillow>=10.0.0
+qrcode>=7.4.0
+av>=16.0.2
+numpy>=2.3.2
+sounddevice>=0.5.0
+brotli>=1.1.0
+Flask>=3.0.0
+websocket-client>=1.9.0
+browser-cookie3>=0.19.1
+pywin32>=306; sys_platform == "win32"
+pip-system-certs
