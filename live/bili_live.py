@@ -1,12 +1,12 @@
-"""BiliLive：B 站直播间监听、自动弹幕、PK 对手播报、AI 上下文。
+"""BiliLive：B 站直播间监听、自动弹幕、PK 对手播报、AI 上下文（最终版）。
 
-v5 修复要点：
-- 补 _AUTO_EXCLUDE_UNAMES / _AUTO_BOT_PATTERNS 导入
-  （缺失会让礼物/上舰/灯牌/进场全链路 NameError 静默失败）
-- 礼物感谢 25s 合并改为「只调度一次」，连击不再反复 cancel
-- SEND_GIFT_V2 统一走 _parse_gift_v2_pb
-- 礼物感谢走 _send_thanks_danmu，不受 AI 门禁 / 20s 全局间隔限制
-- ★ 所有文案硬上限 40 字（fit_text / pick_gift_thanks 双重保证）
+修复要点：
+- INTERACT_WORD_V2 pb 健壮解析，兼容 decode_pb_safe 多种输出
+- 进场欢迎 40s 延迟 + 高能榜校验（uid OR uname 任一匹配），有开关
+- 进场欢迎走独立发送路径，不依赖 ai_reply 门禁
+- 礼物 25s 内同人同礼物合并成"礼物名 xN"
+- PK 对手信息：对手:{名称} 粉丝:{N} 舰长:{N} 粉丝团:{N}
+- 关键节点日志全可见，方便排查
 """
 import asyncio
 import base64 as _b64
@@ -48,13 +48,10 @@ from .utils import (
     _EMOTICON_CACHE_TTL, _AI_CONTEXT_DANMU_N,
     _build_auth_packet, _cookie_to_dict, _fmt_count,
     _is_bot, _item_has_medal, _has_medal_in_data,
-    _AUTO_EXCLUDE_UNAMES, _AUTO_BOT_PATTERNS,
 )
 from .templates import (
-    MAX_LEN,
     _GIFT_POOL, _GUARD_POOL, _GUARD_WELCOME_POOL,
     _MEDAL_POOL, _ENTER_WELCOME_POOL,
-    pick_gift_thanks, fit_text,
 )
 
 
@@ -118,7 +115,7 @@ class BiliLive:
         self._guard_welcome_cooldown = 120
         self._guard_welcomed = {}
 
-        # 进场欢迎：40s 延迟 + 高能榜检查
+        # 进场欢迎：40s 延迟 + 高能榜校验
         self._enter_welcome_enabled = True
         self._enter_welcome_cooldown = 7200
         self._enter_welcome_room_min_interval = 20.0
@@ -126,6 +123,7 @@ class BiliLive:
         self._enter_welcomed = {}
         self._last_enter_welcome_ts = 0.0
         self._enter_welcome_delay = 40.0
+        self._enter_welcome_require_rank = True   # False=不看高能榜
         self._enter_pending = {}
 
         # 灯牌
@@ -160,11 +158,17 @@ class BiliLive:
         self._recent_danmu = deque(maxlen=_AI_CONTEXT_DANMU_N)
         self._recent_danmu_lock = threading.Lock()
 
-    # ---------- 基础属性 ----------
-    def set_ui(self, ui): self.ui = ui
-    def set_print_fn(self, fn): self.print_fn = fn
-    def get_real_room_id(self): return self.real_room_id or self.room_id
-    def is_live(self): return self._last_live_status == 1
+    def set_ui(self, ui):
+        self.ui = ui
+
+    def set_print_fn(self, fn):
+        self.print_fn = fn
+
+    def get_real_room_id(self):
+        return self.real_room_id or self.room_id
+
+    def is_live(self):
+        return self._last_live_status == 1
 
     def request_relogin(self):
         try:
@@ -188,8 +192,10 @@ class BiliLive:
             try:
                 task = running.create_task(coro)
             except Exception as e:
-                try: coro.close()
-                except Exception: pass
+                try:
+                    coro.close()
+                except Exception:
+                    pass
                 log_err(f"_spawn create_task 失败: {e}", room_id=self.room_id)
                 return None
             self._background_tasks.add(task)
@@ -197,8 +203,10 @@ class BiliLive:
             return task
         main_loop = getattr(self, "loop", None)
         if main_loop is None or main_loop.is_closed() or not main_loop.is_running():
-            try: coro.close()
-            except Exception: pass
+            try:
+                coro.close()
+            except Exception:
+                pass
             log_err(f"_spawn 无可用事件循环，丢弃 "
                     f"{getattr(coro, '__qualname__', coro)}",
                     room_id=self.room_id)
@@ -206,30 +214,24 @@ class BiliLive:
         try:
             future = asyncio.run_coroutine_threadsafe(coro, main_loop)
         except Exception as e:
-            try: coro.close()
-            except Exception: pass
+            try:
+                coro.close()
+            except Exception:
+                pass
             log_err(f"_spawn run_coroutine_threadsafe 失败: {e}",
                     room_id=self.room_id)
             return None
 
         def _done(f):
-            try: f.result()
+            try:
+                f.result()
             except Exception as e:
                 log_err(f"_spawn 后台协程异常: {e}", room_id=self.room_id)
         future.add_done_callback(_done)
         return future
 
-    @staticmethod
-    def _task_pending(task):
-        if task is None:
-            return False
-        try:
-            return not task.done()
-        except Exception:
-            return False
-
     # ============================================================
-    # AI 门禁（仅自动弹幕走这里；礼物感谢/进场欢迎不走）
+    # AI 门禁（仅自动弹幕走；进场欢迎不走）
     # ============================================================
     def _auto_ready(self):
         if not self._auto_enabled:
@@ -304,19 +306,15 @@ class BiliLive:
                 pass
         return False
 
-    # ============================================================
-    # 自动弹幕发送（走 _auto_ready 门禁）
-    # ============================================================
     async def _send_auto_danmu(self, text, tag="", reply_mid=0,
-                               priority=False, force=False, max_len=MAX_LEN,
+                               priority=False, force=False, max_len=20,
                                deadline=None):
         if not self._auto_ready():
             return False
         if not text:
             return False
-        text = fit_text(text, max_len)
-        if not text:
-            return False
+        if len(text) > max_len:
+            text = text[:max_len]
         now = time.time()
         if not force and now - self._last_auto_danmu_ts < self._auto_min_interval:
             return False
@@ -333,40 +331,8 @@ class BiliLive:
             log_err(f"自动弹幕发送失败: {e}", room_id=self.room_id)
             return False
 
-    # ============================================================
-    # 礼物感谢专用通道（不走 AI 门禁 / 20s 全局间隔）
-    # ============================================================
-    async def _send_thanks_danmu(self, text, tag="", reply_mid=0,
-                                 priority=True, max_len=MAX_LEN,
-                                 deadline=None):
-        if not text:
-            return False
-        if not self._auto_enabled:
-            return False
-        if self._last_live_status != 1:
-            return False
-        if not account.has_login():
-            return False
-        text = fit_text(text, max_len)
-        if not text:
-            return False
-        try:
-            ok = await self.send_danmu(
-                text, reply_mid=reply_mid, priority=priority,
-                deadline=deadline)
-            if ok:
-                self._last_auto_danmu_ts = time.time()
-                log(f"[自动{tag}] {text}" if tag else f"[自动] {text}",
-                    "AUTO", room_id=self.room_id)
-            return ok
-        except Exception as e:
-            log_err(f"礼物感谢发送失败: {e}", room_id=self.room_id)
-            return False
-
-    # ============================================================
-    # 进场欢迎发送（不走 _auto_ready，只要求登录 + 主播在播）
-    # ============================================================
     async def _send_welcome_danmu(self, text, reply_mid=0):
+        """进场欢迎专用：不走 AI 门禁，只要求登录 + 主播在播。"""
         if not text:
             return False
         if not account.has_login():
@@ -383,9 +349,6 @@ class BiliLive:
             log(f"[WELCOME_SEND] 全局自动间隔未到 "
                 f"({gap:.1f}s < {self._auto_min_interval}s)，丢弃",
                 "AUTO", room_id=self.room_id)
-            return False
-        text = fit_text(text, MAX_LEN)
-        if not text:
             return False
         try:
             ok = await self.send_danmu(text, reply_mid=reply_mid,
@@ -406,15 +369,9 @@ class BiliLive:
         if not pb_b64:
             return out
         try:
-            s = "".join(pb_b64.split())
-            pad = (-len(s)) % 4
-            if pad:
-                s += "=" * pad
-            tree = decode_pb_safe(_b64.b64decode(s))
+            tree = decode_pb_safe(_b64.b64decode(pb_b64))
         except Exception:
             return out
-        if isinstance(tree, list):
-            tree = next((x for x in tree if isinstance(x, dict)), {})
         if not isinstance(tree, dict):
             return out
 
@@ -431,13 +388,20 @@ class BiliLive:
             if isinstance(it, int):
                 return it
             if isinstance(it, str):
-                try: return int(it)
-                except Exception: return 0
+                try:
+                    return int(it)
+                except Exception:
+                    return 0
             if isinstance(it, dict):
-                for k in ("varint", "uint", "int", "sint", "value"):
+                for k in ("varint", "int", "uint"):
                     v = it.get(k)
-                    if isinstance(v, int) and not isinstance(v, bool):
+                    if isinstance(v, int):
                         return v
+                    if isinstance(v, str):
+                        try:
+                            return int(v)
+                        except Exception:
+                            pass
             return 0
 
         def _to_str(it):
@@ -478,52 +442,35 @@ class BiliLive:
         return out
 
     # ============================================================
-    # 礼物感谢（25s 同人同礼物合并，只调度一次）
+    # 礼物感谢（25s 同人同礼物合并）
     # ============================================================
-    async def _thank_gift_core(self, uname, gift_name, num, price,
-                               coin_type=""):
+    async def _thank_gift_core(self, uname, gift_name, num, price):
         if not uname:
             return
-        if not self._auto_enabled:
+        if not self._auto_ready():
             return
         if self._is_excluded_user(uname):
-            log(f"[GIFT_SKIP] 排除用户 uname={uname}", "AUTO",
-                show=False, room_id=self.room_id)
             return
         gift_name = (gift_name or "礼物").strip() or "礼物"
-        try:
-            num = int(num or 1)
-        except Exception:
-            num = 1
-        if num <= 0:
-            num = 1
-
         key = (uname, gift_name)
         entry = self._pending_gifts.get(key)
         if entry is None:
             entry = {"count": 0, "big": False, "task": None}
             self._pending_gifts[key] = entry
-
-        entry["count"] += num
-        try:
-            price = int(price or 0)
-        except Exception:
-            price = 0
-        if price * num >= 10000:
+        entry["count"] += (num or 1)
+        if (price or 0) * (num or 1) >= 10000:
             entry["big"] = True
-
-        # ★ 只在没有活跃 flush 任务时调度一次；连击只累加
-        if not self._task_pending(entry.get("task")):
-            entry["task"] = self._spawn(
+        old = entry.get("task")
+        if old and not old.done():
+            old.cancel()
+        try:
+            entry["task"] = asyncio.create_task(
                 self._flush_gift_thank_after(key, self._gift_flush_delay))
-            if entry["task"] is None:
-                log_err(f"礼物感谢调度失败 uname={uname} gift={gift_name}",
-                        room_id=self.room_id)
-
+        except Exception:
+            pass
         log(f"[GIFT_BUFFER] uname={uname} gift={gift_name} +{num} "
-            f"total={entry['count']} big={entry['big']} "
-            f"coin={coin_type or '-'}",
-            "AUTO", show=False, room_id=self.room_id)
+            f"total={entry['count']}", "AUTO", show=False,
+            room_id=self.room_id)
 
     async def _flush_gift_thank_after(self, key, delay):
         try:
@@ -532,85 +479,61 @@ class BiliLive:
             return
         if self.shutdown_event.is_set():
             return
-
         entry = self._pending_gifts.pop(key, None)
         if not entry:
             return
         uname, gift_name = key
-        count = int(entry.get("count", 0) or 0)
+        count = entry.get("count", 0)
         if count <= 0:
             return
-
         now = time.time()
-        if not entry.get("big"):
-            left = self._gift_thank_cooldown - (
-                now - self._gift_thanked.get(uname, 0))
+        is_big = entry.get("big", False)
+        if not is_big:
+            last = self._gift_thanked.get(uname, 0)
+            left = self._gift_thank_cooldown - (now - last)
             if left > 0:
-                entry["task"] = None
-                self._pending_gifts[key] = entry
-                entry["task"] = self._spawn(
+                entry["task"] = asyncio.create_task(
                     self._flush_gift_thank_after(key, left))
-                log(f"[GIFT_COOLDOWN] uname={uname} "
-                    f"冷却 {left:.1f}s 后再感谢",
-                    "AUTO", show=False, room_id=self.room_id)
+                self._pending_gifts[key] = entry
                 return
-
-        text = pick_gift_thanks(uname, gift_name, count, max_len=MAX_LEN)
-        ok = await self._send_thanks_danmu(
-            text, tag="礼物", priority=True, max_len=MAX_LEN)
+        gift_desc = f"{gift_name} x{count}" if count > 1 else gift_name
+        template = _GIFT_POOL.pick()
+        try:
+            text = template.format(uname=uname, gift=gift_desc, num=count)
+        except Exception:
+            text = f"感谢{uname}的{gift_desc}~"
+        if len(text) > 20:
+            text = f"{uname}老板大气！"[:20]
+        ok = await self._send_auto_danmu(text, tag="礼物")
         if ok:
             self._gift_thanked[uname] = time.time()
-            log(f"[GIFT_FLUSH] ✓ uname={uname} gift={gift_name} "
-                f"count={count} len={len(text)} text={text!r}",
-                "AUTO", show=False, room_id=self.room_id)
-        else:
-            log(f"[GIFT_FLUSH] ✗ uname={uname} gift={gift_name} "
-                f"count={count} text={text!r}",
+            log(f"[GIFT_FLUSH] uname={uname} gift={gift_name} count={count}",
                 "AUTO", show=False, room_id=self.room_id)
 
     async def _maybe_thank_gift(self, d):
         if not isinstance(d, dict):
             return
-        if d.get("pb"):
-            await self._maybe_thank_gift_v2(d)
-            return
-        uname = (d.get("uname") or d.get("uname_v2") or "").strip()
-        gift = (d.get("giftName") or d.get("gift_name") or "").strip()
-        num = (_safe_int(d.get("num", 1))
-               or _safe_int(d.get("total_num", 1)) or 1)
-        price = (_safe_int(d.get("price", 0))
-                 or _safe_int(d.get("discount_price", 0)) or 0)
         await self._thank_gift_core(
-            uname, gift, num, price, d.get("coin_type", "") or "")
+            d.get("uname") or "",
+            d.get("giftName") or d.get("gift_name") or "",
+            _safe_int(d.get("num", 1)) or 1,
+            _safe_int(d.get("price", 0)) or 0)
 
     async def _maybe_thank_gift_v2(self, d):
         if not isinstance(d, dict):
             return
-        pb = d.get("pb") or ""
-        info = {}
-        if pb:
-            try:
-                info = _parse_gift_v2_pb(pb)
-            except Exception as e:
-                log(f"[GIFT_V2_PARSE_FAIL] {e}", "AUTO",
-                    show=False, room_id=self.room_id)
-                info = {}
-
-        uname = (info.get("uname") or d.get("uname") or "").strip()
-        gift = (info.get("gift_name")
-                or d.get("giftName") or d.get("gift_name") or "").strip()
-        num = (_safe_int(info.get("num", 0))
-               or _safe_int(d.get("num", 1)) or 1)
-        price = (_safe_int(info.get("price", 0))
-                 or _safe_int(d.get("price", 0)) or 0)
-
-        if not uname:
-            log(f"[GIFT_V2_PARSE_FAIL] uname 为空 gift={gift!r} "
-                f"pb_len={len(pb)}", "AUTO", show=False,
-                room_id=self.room_id)
+        pb_b64 = d.get("pb", "") or ""
+        if not pb_b64:
+            return
+        try:
+            info = _parse_gift_v2_pb(pb_b64)
+        except Exception:
             return
         await self._thank_gift_core(
-            uname, gift, num, price, info.get("coin_type", "") or "")
+            info.get("uname") or "",
+            info.get("gift_name") or "",
+            info.get("num", 1) or 1,
+            info.get("price", 0) or 0)
 
     # ============================================================
     # 上舰欢迎
@@ -661,17 +584,15 @@ class BiliLive:
             text = template.format(role=role)
         except Exception:
             text = f"欢迎上{role}！"
-        text = fit_text(text, MAX_LEN)
+        if len(text) > 40:
+            text = f"欢迎上{role}！"[:40]
         ok = await self._send_auto_danmu(
             text, tag="舰长欢迎", reply_mid=uid,
-            priority=True, force=True, max_len=MAX_LEN)
+            priority=True, force=True, max_len=40)
         if ok:
-            log(f"[GUARD_WELCOME] ✓ cmd={cmd} uid={uid} uname={uname} "
-                f"role={role} num={num} len={len(text)}",
+            log(f"[GUARD_WELCOME] cmd={cmd} uid={uid} uname={uname} "
+                f"role={role} num={num} text={text!r}",
                 "AUTO", show=False, room_id=self.room_id)
-        else:
-            log(f"[GUARD_WELCOME] ✗ cmd={cmd} uid={uid} uname={uname} "
-                f"role={role}", "AUTO", show=False, room_id=self.room_id)
 
     # ============================================================
     # 进场欢迎：调度 + 40s 后查高能榜
@@ -771,16 +692,21 @@ class BiliLive:
                 return
             if self.shutdown_event.is_set():
                 return
-            in_rank = await self._check_user_in_rank(uid, uname)
-            if in_rank is False:
-                log(f"[WELCOME_SKIP] uname={uname} uid={uid} "
-                    f"{self._enter_welcome_delay:.0f}s 后已不在高能榜，跳过",
-                    "AUTO", room_id=self.room_id)
-                return
-            if in_rank is None:
+            if self._enter_welcome_require_rank:
+                in_rank = await self._check_user_in_rank(uid, uname)
+                if in_rank is False:
+                    log(f"[WELCOME_SKIP] uname={uname} uid={uid} "
+                        f"{self._enter_welcome_delay:.0f}s 后已不在高能榜，跳过",
+                        "AUTO", room_id=self.room_id)
+                    return
+                if in_rank is None:
+                    log(f"[WELCOME_CHECK] uname={uname} uid={uid} "
+                        f"查询失败/不可用，保守放行",
+                        "AUTO", room_id=self.room_id)
+            else:
                 log(f"[WELCOME_CHECK] uname={uname} uid={uid} "
-                    f"查询失败/不可用，保守放行", "AUTO",
-                    room_id=self.room_id)
+                    f"高能榜检查已关闭（require_rank=False），直接放行",
+                    "AUTO", room_id=self.room_id)
             now = time.time()
             if now - self._enter_welcomed.get(uname, 0) < \
                     self._enter_welcome_cooldown:
@@ -802,7 +728,8 @@ class BiliLive:
                 text = template.format()
             except Exception:
                 text = "欢迎来到直播间~"
-            text = fit_text(text, MAX_LEN)
+            if len(text) > 40:
+                text = text[:40]
             ok = await self._send_welcome_danmu(text, reply_mid=uid)
             if ok:
                 self._last_enter_welcome_ts = time.time()
@@ -836,7 +763,8 @@ class BiliLive:
             self._medal_request_cooldown
 
     def _build_medal_text(self, uname, uid=0):
-        return fit_text(_MEDAL_POOL.pick(), MAX_LEN)
+        text = _MEDAL_POOL.pick()
+        return text[:40] if len(text) > 40 else text
 
     async def _check_user_online_and_medal(self, uid, uname=""):
         if not uid and not uname:
@@ -902,15 +830,12 @@ class BiliLive:
             return
         if not self._should_request_medal(uname):
             return
-        key = uid or uname
-        if key in self._medal_pending:
+        if uid in self._medal_pending:
             return
         if len(self._medal_pending) >= self._medal_pending_max:
             return
-        task = self._spawn(self._delayed_medal_request(key, uid, uname))
-        if task is None:
-            return
-        self._medal_pending[key] = {
+        task = asyncio.create_task(self._delayed_medal_request(uid, uname))
+        self._medal_pending[uid] = {
             "uname": uname, "uid": uid,
             "enter_ts": time.time(), "task": task,
         }
@@ -918,31 +843,31 @@ class BiliLive:
             f"{self._medal_enter_delay:.0f}s 后检查",
             "AUTO", show=False, room_id=self.room_id)
 
-    async def _delayed_medal_request(self, key, uid, uname):
+    async def _delayed_medal_request(self, uid, uname):
         try:
             await asyncio.sleep(self._medal_enter_delay)
         except asyncio.CancelledError:
-            self._medal_pending.pop(key, None)
+            self._medal_pending.pop(uid, None)
             return
-        entry = self._medal_pending.get(key)
+        entry = self._medal_pending.get(uid)
         if not entry or self.shutdown_event.is_set():
-            self._medal_pending.pop(key, None)
+            self._medal_pending.pop(uid, None)
             return
         if time.time() - entry["enter_ts"] >= self._medal_max_wait:
-            self._medal_pending.pop(key, None)
+            self._medal_pending.pop(uid, None)
             return
         if not self._should_request_medal(uname):
-            self._medal_pending.pop(key, None)
+            self._medal_pending.pop(uid, None)
             return
         check = await self._check_user_online_and_medal(uid, uname)
         if check is None:
             if not self._medal_check_online_on_fail:
-                self._medal_pending.pop(key, None)
+                self._medal_pending.pop(uid, None)
                 return
         else:
             in_rank, has_medal = check
             if not in_rank or has_medal:
-                self._medal_pending.pop(key, None)
+                self._medal_pending.pop(uid, None)
                 return
         now = time.time()
         wait_local = max(0.0, self._last_medal_send_ts
@@ -956,20 +881,20 @@ class BiliLive:
             try:
                 await asyncio.sleep(wait)
             except asyncio.CancelledError:
-                self._medal_pending.pop(key, None)
+                self._medal_pending.pop(uid, None)
                 return
             if self.shutdown_event.is_set():
-                self._medal_pending.pop(key, None)
+                self._medal_pending.pop(uid, None)
                 return
             if time.time() - entry["enter_ts"] >= self._medal_max_wait:
-                self._medal_pending.pop(key, None)
+                self._medal_pending.pop(uid, None)
                 return
         text = self._build_medal_text(uname, uid)
         deadline = entry["enter_ts"] + self._medal_max_wait
         ok = await self._send_auto_danmu(
             text, tag="灯牌", reply_mid=uid,
-            priority=True, force=True, max_len=MAX_LEN, deadline=deadline)
-        self._medal_pending.pop(key, None)
+            priority=True, force=True, max_len=40, deadline=deadline)
+        self._medal_pending.pop(uid, None)
         if ok:
             self._last_medal_send_ts = time.time()
             rate_limit.set_medal_global_ts(time.time())
@@ -984,8 +909,8 @@ class BiliLive:
         if not rate_limit.try_acquire_guard_slot(
                 self._guard_remind_interval, self.room_id):
             return
-        text = fit_text(_GUARD_POOL.pick(), MAX_LEN)
-        ok = await self._send_auto_danmu(text, tag="上舰", max_len=MAX_LEN)
+        text = _GUARD_POOL.pick()
+        ok = await self._send_auto_danmu(text, tag="上舰")
         if not ok:
             rate_limit.release_guard_slot(self.room_id)
 
@@ -1006,9 +931,6 @@ class BiliLive:
             except asyncio.TimeoutError:
                 pass
 
-    # ============================================================
-    # 自动扫描 body 里的消息（派发到各处理器）
-    # ============================================================
     async def _auto_scan_body(self, body):
         if not self._auto_enabled:
             return
@@ -1117,24 +1039,20 @@ class BiliLive:
         compact = (f"对手:{name} 粉丝:{_fmt_count(stats['attention'])} "
                    f"舰长:{_fmt_count(stats['guard'])} "
                    f"粉丝团:{_fmt_count(stats['fans_club'])}")
-        if len(compact) <= MAX_LEN:
+        if len(compact) <= 40:
             ok = await self._send_auto_danmu(
-                compact, tag="PK对手", priority=True, force=True,
-                max_len=MAX_LEN)
+                compact, tag="PK对手", priority=True, force=True, max_len=40)
             if ok:
                 log(f"[PK_OPPO_INFO] name={name} compact",
                     "PK", show=False, room_id=self.room_id)
             return
-        line1 = fit_text(
-            f"对手:{name[:20]} 粉丝:{_fmt_count(stats['attention'])}",
-            MAX_LEN)
-        line2 = fit_text(
-            f"舰长:{_fmt_count(stats['guard'])} "
-            f"粉丝团:{_fmt_count(stats['fans_club'])}", MAX_LEN)
+        line1 = (f"对手:{name[:20]} 粉丝:"
+                 f"{_fmt_count(stats['attention'])}")[:40]
+        line2 = (f"舰长:{_fmt_count(stats['guard'])} "
+                 f"粉丝团:{_fmt_count(stats['fans_club'])}")[:40]
         for t in (line1, line2):
             if not await self._send_auto_danmu(
-                    t, tag="PK对手", priority=True, force=True,
-                    max_len=MAX_LEN):
+                    t, tag="PK对手", priority=True, force=True, max_len=40):
                 break
 
     def _maybe_send_oppo_info(self):
@@ -1372,8 +1290,10 @@ class BiliLive:
             if objs:
                 parsed = []
                 for o in objs:
-                    try: parsed.append(json.loads(o))
-                    except Exception: parsed.append(o)
+                    try:
+                        parsed.append(json.loads(o))
+                    except Exception:
+                        parsed.append(o)
                 result["body_type"] = "json" if len(parsed) == 1 else "json-multi"
                 result["body"] = parsed[0] if len(parsed) == 1 else parsed
                 return result
@@ -1599,7 +1519,6 @@ class BiliLive:
         last_anchor = 0
         last_ls = -1
         last_pop = -1
-        last_fans = -1
         last_title = ""
         last_watched = 0.0
         while not self.shutdown_event.is_set():
@@ -1636,7 +1555,6 @@ class BiliLive:
                             last_title = title
                     if fans:
                         self.status_callback("粉丝", fans)
-                        last_fans = fans
                 now = time.time()
                 if now - last_watched >= _ACTIVE_REFRESH_WATCHED_INTERVAL:
                     last_watched = now
@@ -1860,9 +1778,6 @@ class BiliLive:
 
     async def send_danmu(self, msg, reply_mid=0, replay_dmid="",
                          priority=False, deadline=None):
-        msg = fit_text(msg, MAX_LEN)   # ★ 最后一道保险
-        if not msg:
-            return False
         wait, ok = rate_limit.schedule_send_slot(
             deadline=deadline, priority=priority)
         if not ok:
@@ -2073,8 +1988,10 @@ class BiliLive:
                 m = item.get("medal")
                 mn, ml = "", 0
                 if isinstance(m, list) and len(m) >= 2:
-                    try: ml = int(m[0]) if m[0] else 0
-                    except Exception: ml = 0
+                    try:
+                        ml = int(m[0]) if m[0] else 0
+                    except Exception:
+                        ml = 0
                     if isinstance(m[1], str):
                         mn = m[1]
                 if self.print_fn:
@@ -2305,18 +2222,24 @@ class BiliLive:
         for entry in list(self._pending_gifts.values()):
             t = entry.get("task")
             if t and not t.done():
-                try: t.cancel()
-                except Exception: pass
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
         self._pending_gifts.clear()
         for entry in list(self._medal_pending.values()):
             t = entry.get("task")
             if t and not t.done():
-                try: t.cancel()
-                except Exception: pass
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
         self._medal_pending.clear()
         for t in list(self._enter_pending.values()):
-            try: t.cancel()
-            except Exception: pass
+            try:
+                t.cancel()
+            except Exception:
+                pass
         self._enter_pending.clear()
         for t in (self.room_info_task, self.heartbeat_task,
                   self.active_pull_task, self.account_task,
@@ -2329,8 +2252,10 @@ class BiliLive:
                     pass
         self._auto_task = None
         for t in list(self._background_tasks):
-            try: t.cancel()
-            except Exception: pass
+            try:
+                t.cancel()
+            except Exception:
+                pass
         self._background_tasks.clear()
         if self.ws:
             try:
