@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # main.py
-"""程序入口"""
+"""程序入口
+
+本次修复重点：
+1. 红包模块导入失败、回调注册失败、状态恢复失败 —— 全部加日志，不再静默
+2. 红包 on_ui_event 回调完整性增强
+3. 登录成功 / 切换账号后红包恢复加日志
+4. 退出时红包清理加日志
+5. like_panel 多路径兼容导入
+6. 启动时 prefetch_like_panel_data()
+7. 退出时 global_stop_live_monitor()
+"""
+
 import argparse
 import asyncio
 import faulthandler
@@ -24,19 +35,62 @@ from logger import log, log_err
 from live import BiliLive
 from ui import TkUI
 
-# ============================================================
-#  ★ Windows asyncio 修复：抑制 ConnectionResetError 噪音
-#    原因：Python 3.14 的 Proactor 在 shutdown 时对端已关闭连接
-#    现象：Exception in callback _call_connection_lost()
-#          ConnectionResetError: [WinError 10054]
-#    影响：无（仅日志噪音），但会污染输出，需彻底静默
-# ============================================================
-def _patch_proactor_transport():
-    """Patch Windows Proactor 传输层，吞掉 shutdown 阶段的
-    ConnectionResetError / ConnectionAbortedError / BrokenPipeError。
 
-    注意：必须保留 finally 里的清理逻辑，避免 socket fd 泄漏。
-    """
+# ============================================================
+# 红包模块导入（带明确日志）
+# ============================================================
+
+_red_packet_available = False
+try:
+    from red_packet import red_packet_manager
+    _red_packet_available = True
+    log("红包模块导入成功", "RP", show=False)
+except Exception as _e_rp:
+    log_err(f"红包模块导入失败: {_e_rp}")
+    red_packet_manager = None
+
+
+# ============================================================
+# like_panel 多路径导入
+# ============================================================
+
+prefetch_like_panel_data = None
+global_stop_live_monitor = None
+
+_lp_errors = []
+for _mod in (
+    "ui.like_panel",
+    "ui.dialogs.like_panel",
+    "ui.panels.like_panel",
+    "like_panel",
+):
+    try:
+        _m = __import__(
+            _mod,
+            fromlist=[
+                "prefetch_like_panel_data",
+                "global_stop_live_monitor",
+            ],
+        )
+        prefetch_like_panel_data = getattr(
+            _m, "prefetch_like_panel_data", None)
+        global_stop_live_monitor = getattr(
+            _m, "global_stop_live_monitor", None)
+        if prefetch_like_panel_data is not None:
+            log(f"like_panel 模块加载: {_mod}", "LIKE", show=False)
+            break
+    except Exception as _e:
+        _lp_errors.append(f"{_mod}: {_e}")
+
+if prefetch_like_panel_data is None:
+    log_err("加载 like_panel 失败: " + " | ".join(_lp_errors))
+
+
+# ============================================================
+# Windows asyncio 修复
+# ============================================================
+
+def _patch_proactor_transport():
     if not _sys.platform.startswith("win"):
         return
     try:
@@ -101,8 +155,9 @@ _patch_proactor_transport()
 
 
 # ============================================================
-#  ★ 兼容导入 dialogs（ui.dialogs 优先 → dialogs → 占位）
+# dialogs 导入
 # ============================================================
+
 try:
     from ui.dialogs import LoginDialog, AccountDialog
 except Exception:
@@ -129,9 +184,7 @@ except Exception:
                 except Exception:
                     pass
 
-# ============================================================
-#  ★ 兼容导入 live_recorder（缺失时使用占位对象）
-# ============================================================
+
 try:
     from live_recorder import recorder_manager
 except Exception as _e:
@@ -382,7 +435,7 @@ def main():
                          name="mem-watch").start()
 
     # ============================================================
-    #  ★ 未登录自动弹登录窗口（最多 3 次，每 60 秒检查一次）
+    # 未登录自动弹登录窗口
     # ============================================================
     def _start_login_watcher():
         attempts = [0]
@@ -397,8 +450,7 @@ def main():
                     return
                 if attempts[0] >= max_attempts:
                     log("已自动弹出登录窗口 3 次仍未登录，"
-                        "请手动点击「未登录」按钮登录",
-                        "AUTH")
+                        "请手动点击「未登录」按钮登录", "AUTH")
                     return
                 attempts[0] += 1
                 log(f"检测到未登录，自动弹出登录窗口"
@@ -420,7 +472,7 @@ def main():
             pass
 
     # ============================================================
-    #  发送弹幕 / 表情
+    # 发送弹幕 / 表情
     # ============================================================
     _EMOTE_PREFIXES = ("/emote ", "/e ", "/表情 ", "/t ")
 
@@ -550,14 +602,18 @@ def main():
                          name=f"like-report-{room_id}").start()
         return True, ""
 
+    # ============================================================
+    # 红包 UI 事件回调
+    # ============================================================
     def _rp_ui_event(room_id, msg, style="yellow"):
         try:
             ui_ref = holder.get("ui")
             if ui_ref is None:
+                log_err(f"红包事件回调失败: ui 未就绪 room={room_id}")
                 return
             _post_ui(ui_ref.add_event, int(room_id or 0), msg, style)
-        except Exception:
-            pass
+        except Exception as e:
+            log_err(f"红包事件回调异常: {e}")
 
     # ---- 添加 / 删除房间 ----
     def add_room_cb(room_id):
@@ -586,31 +642,34 @@ def main():
                 live.set_ui(holder["ui"])
 
                 async def _register_rp(_rid=room_id, _live=live):
+                    if not _red_packet_available:
+                        return
                     try:
-                        from red_packet import red_packet_manager
                         red_packet_manager.register_room(_rid, 0)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_err(f"注册红包监听(0)失败 room={_rid}: {e}")
+
                     for _ in range(60):
                         if getattr(_live, "anchor_uid", 0):
                             try:
-                                from red_packet import red_packet_manager
                                 red_packet_manager.register_room(
                                     _rid, _live.anchor_uid)
                                 log(f"红包监听已注册 房间 {_rid} "
                                     f"(UID={_live.anchor_uid})", "RP")
                             except Exception as e:
-                                log_err(f"注册红包监听失败: {e}")
+                                log_err(
+                                    f"注册红包监听失败 room={_rid}: {e}")
                             return
                         await asyncio.sleep(1)
+
+                    log_err(f"红包监听注册超时 room={_rid}")
+
                 asyncio.create_task(_register_rp())
 
-                # ★ 消息转发：AI 异常不再静默
                 async def print_msg(msg, style=None, color_info=None,
                                      _rid=room_id):
                     _post_ui(holder["ui"].add_event, _rid, msg,
                              style, color_info)
-                    # ★ 消息交给 AI 自动回复模块（异常不再静默）
                     try:
                         from ai_reply import ai_reply_manager
                         ai_reply_manager.on_message(
@@ -680,11 +739,11 @@ def main():
         return True, ""
 
     def _remove_room(room_id):
-        try:
-            from red_packet import red_packet_manager
-            red_packet_manager.unregister_room(room_id)
-        except Exception:
-            pass
+        if _red_packet_available:
+            try:
+                red_packet_manager.unregister_room(room_id)
+            except Exception as e:
+                log_err(f"注销红包监听失败 room={room_id}: {e}")
         try:
             recorder_manager.unregister_room(room_id)
         except Exception as e:
@@ -787,18 +846,26 @@ def main():
                     refresh_account()
                 except Exception as e:
                     log_err(f"刷新账号失败: {e}")
-                # ★ 登录成功后自动恢复红包（如配置是开启状态）
-                try:
-                    from red_packet import red_packet_manager
-                    if red_packet_manager.auto_start_if_preferred():
-                        log("登录成功，红包已自动恢复运行", "RP")
+
+                # 登录成功 → 尝试恢复红包
+                if _red_packet_available:
+                    try:
+                        ok = red_packet_manager.auto_start_if_preferred()
+                        if ok:
+                            log("登录成功，红包已自动恢复运行", "RP")
+                        else:
+                            log("登录成功，红包未恢复（配置未开启或无房间）",
+                                "RP", show=False)
                         try:
-                            if red_packet_manager.on_status_update:
+                            if getattr(
+                                red_packet_manager, "on_status_update", None
+                            ):
                                 red_packet_manager.on_status_update()
-                        except Exception:
-                            pass
-                except Exception as e:
-                    log_err(f"恢复红包状态失败: {e}")
+                        except Exception as e:
+                            log_err(f"红包状态回调异常: {e}")
+                    except Exception as e:
+                        log_err(f"恢复红包状态失败: {e}")
+
             return LoginDialog(root, on_saved)
         _open_dialog_safely(_open, "登录对话框")
 
@@ -908,18 +975,23 @@ def main():
                     acc = data["accounts"].get(mid, {})
                     log(f"已切换到: {acc.get('uname', mid)}", "AUTH")
                     trigger_reconnect()
-                    # ★ 切换账号后也尝试恢复红包
-                    try:
-                        from red_packet import red_packet_manager
-                        if red_packet_manager.auto_start_if_preferred():
-                            log("账号切换后红包已恢复运行", "RP")
+
+                    # 切换账号后尝试恢复红包
+                    if _red_packet_available:
+                        try:
+                            ok = red_packet_manager.auto_start_if_preferred()
+                            if ok:
+                                log("账号切换后红包已恢复运行", "RP")
                             try:
-                                if red_packet_manager.on_status_update:
+                                if getattr(
+                                    red_packet_manager,
+                                    "on_status_update", None
+                                ):
                                     red_packet_manager.on_status_update()
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
+                            except Exception as e:
+                                log_err(f"红包状态回调异常: {e}")
+                        except Exception as e:
+                            log_err(f"切换账号后恢复红包失败: {e}")
                 else:
                     log_err(f"切换失败: 未找到账号 {mid}")
             except Exception as e:
@@ -964,11 +1036,17 @@ def main():
                   logout_account_cb=do_logout)
     holder["ui"] = ui
 
-    try:
-        from red_packet import red_packet_manager
-        red_packet_manager.on_ui_event = _rp_ui_event
-    except Exception:
-        pass
+    # ============================================================
+    # 注册红包 UI 事件回调（关键！之前静默吞掉）
+    # ============================================================
+    if _red_packet_available:
+        try:
+            red_packet_manager.on_ui_event = _rp_ui_event
+            log("红包 UI 事件回调已注册", "RP", show=False)
+        except Exception as e:
+            log_err(f"注册红包 UI 事件回调失败: {e}")
+    else:
+        log_err("红包模块不可用，红包功能将无法工作")
 
     root.after(30, _drain_ui_queue)
     root.after(50, prewarm_all)
@@ -977,11 +1055,19 @@ def main():
     _start_login_watcher()
 
     # ============================================================
-    # ★ 启动 AI 自动回复（彻底修复：配置检查 + 自动启用）
-    #   规则：
-    #   - 有有效端点但 enabled=false → 自动改成 true（用户配了端点就是想用）
-    #   - 有端点但全部禁用/缺字段 → 明确告警
-    #   - 启动结果无论成功失败都在 UI 显示
+    # 点赞面板后台预取
+    # ============================================================
+    try:
+        if prefetch_like_panel_data is not None:
+            prefetch_like_panel_data()
+            log("点赞面板后台预取已启动", "LIKE", show=False)
+        else:
+            log_err("点赞面板预取不可用（模块未加载）")
+    except Exception as _e:
+        log_err(f"启动点赞面板预取失败: {_e}")
+
+    # ============================================================
+    # 启动 AI 自动回复
     # ============================================================
     try:
         from ai_reply import (
@@ -1018,11 +1104,16 @@ def main():
     except Exception as e:
         log_err(f"启动 AI 自动回复失败: {e}")
 
-    # ---- 从磁盘恢复红包开关 ----
+    # ============================================================
+    # 从磁盘恢复红包开关
+    # ============================================================
     def _restore_rp_state():
+        if not _red_packet_available:
+            log_err("红包模块不可用，跳过红包状态恢复")
+            return
         try:
-            from red_packet import red_packet_manager
-            if red_packet_manager.auto_start_if_preferred():
+            ok = red_packet_manager.auto_start_if_preferred()
+            if ok:
                 log("红包已自动恢复运行（上次退出时为开启状态）", "RP")
             else:
                 log("红包保持关闭（上次退出时为关闭状态或未登录）",
@@ -1130,7 +1221,7 @@ def main():
     root.after(1500, refresh_account)
     root.after(8000, _restore_rp_state)
 
-    # ★ 启动 15 秒后自检 AI 状态（在 UI 上醒目显示）
+    # 15 秒后自检 AI 状态
     def _check_ai_state():
         try:
             from ai_reply import ai_reply_manager
@@ -1150,6 +1241,13 @@ def main():
     root.after(15000, _check_ai_state)
 
     def on_close():
+        # 停止点赞面板全局开播监控
+        try:
+            if global_stop_live_monitor is not None:
+                global_stop_live_monitor()
+        except Exception as _e:
+            log_err(f"停止点赞面板开播监控失败: {_e}")
+
         _ui_queue_closed.set()
         while True:
             try:
@@ -1158,22 +1256,30 @@ def main():
                 break
             except Exception:
                 break
-        try:
-            from red_packet import red_packet_manager
-            red_packet_manager.stop()
-            red_packet_manager.on_ui_event = None
-        except Exception:
-            pass
+
+        # 停止红包
+        if _red_packet_available:
+            try:
+                red_packet_manager.stop()
+                log("红包已停止", "RP", show=False)
+            except Exception as e:
+                log_err(f"停止红包失败: {e}")
+            try:
+                red_packet_manager.on_ui_event = None
+            except Exception:
+                pass
+
         try:
             recorder_manager.stop_all()
         except Exception:
             pass
-        # ★ 停止 AI 自动回复
+
         try:
             from ai_reply import ai_reply_manager
             ai_reply_manager.stop()
         except Exception:
             pass
+
         try:
             avatar_cache._clean_disk(force=True)
             st = avatar_cache.get_stats()
@@ -1181,6 +1287,7 @@ def main():
                 f"({st['disk_bytes'] // 1024}KB)", "MEM", show=False)
         except Exception:
             pass
+
         try:
             stop_event = holder.get("stop_event")
             loop = holder.get("loop")
@@ -1191,10 +1298,12 @@ def main():
                     pass
         except Exception:
             pass
+
         try:
             root.destroy()
         except Exception:
             pass
+
         try:
             if _FAULT_FILE is not None:
                 faulthandler.disable()
