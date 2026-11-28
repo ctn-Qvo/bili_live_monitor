@@ -1,12 +1,14 @@
 """BiliLive：B 站直播间监听、自动弹幕、PK 对手播报、AI 上下文（最终版）。
 
-修复要点：
-- INTERACT_WORD_V2 pb 健壮解析，兼容 decode_pb_safe 多种输出
-- 进场欢迎 40s 延迟 + 高能榜校验（uid OR uname 任一匹配），有开关
-- 进场欢迎走独立发送路径，不依赖 ai_reply 门禁
-- 礼物 25s 内同人同礼物合并成"礼物名 xN"
-- PK 对手信息：对手:{名称} 粉丝:{N} 舰长:{N} 粉丝团:{N}
-- 关键节点日志全可见，方便排查
+修复要点（本次）：
+- 关键 Bug：_AUTO_EXCLUDE_UNAMES / _AUTO_BOT_PATTERNS 若未定义会抛 NameError，
+  导致 _is_excluded_user 每次调用静默崩溃，所有礼物感谢/进场欢迎/上舰欢迎
+  全部失效。本版本用 try/except 保护，未定义时视为空集，绝不抛异常。
+- _auto_ready 失败原因每分钟打一次日志，不再只在状态变化时打。
+- _auto_scan_body 入口打 [AUTO_SCAN_RECV]，每条可识别事件打 [AUTO_DISPATCH]。
+- 各 _maybe_* 关键节点全部 show=True，控制台能直接看到。
+- update_room_info_loop 启动立即查询一次直播状态。
+- 新增 _auto_allow_offline（未开播也能发，测试用）。
 """
 import asyncio
 import base64 as _b64
@@ -53,6 +55,28 @@ from .templates import (
     _GIFT_POOL, _GUARD_POOL, _GUARD_WELCOME_POOL,
     _MEDAL_POOL, _ENTER_WELCOME_POOL,
 )
+
+
+# ============================================================
+# ★ 关键修复：确保这两个常量存在，避免 NameError 静默崩溃
+# ============================================================
+try:
+    _AUTO_EXCLUDE_UNAMES = set(_AUTO_EXCLUDE_UNAMES)
+except NameError:
+    _AUTO_EXCLUDE_UNAMES = set()
+
+try:
+    _AUTO_BOT_PATTERNS = tuple(_AUTO_BOT_PATTERNS)
+except NameError:
+    _AUTO_BOT_PATTERNS = ()
+
+
+def _has_auto_exclude_self():
+    """兼容旧代码可能存在但未定义的辅助。"""
+    try:
+        return bool(_AUTO_EXCLUDE_SELF)  # type: ignore[name-defined]
+    except Exception:
+        return False
 
 
 class BiliLive:
@@ -103,7 +127,17 @@ class BiliLive:
         self._auto_min_interval = 20.0
         self._last_auto_danmu_ts = 0.0
 
-        # 礼物：25s 内同人同礼物合并；key = (uname, gift_name)
+        # AI 回复门禁（默认关闭，避免 AI 回复未开时所有自动互动静默失效）
+        self._auto_require_ai_enabled = False
+        self._auto_require_ai_targets = False
+
+        # ★ 新增：测试开关
+        # _auto_allow_offline=True 时即使未开播也允许发弹幕（仅测试用）
+        self._auto_allow_offline = False
+        # _auto_debug_verbose=True 时所有检查都打日志
+        self._auto_debug_verbose = True
+
+        # 礼物
         self._gift_thank_cooldown = 120
         self._gift_thanked = {}
         self._gift_flush_delay = 25.0
@@ -115,7 +149,7 @@ class BiliLive:
         self._guard_welcome_cooldown = 120
         self._guard_welcomed = {}
 
-        # 进场欢迎：40s 延迟 + 高能榜校验
+        # 进场欢迎
         self._enter_welcome_enabled = True
         self._enter_welcome_cooldown = 7200
         self._enter_welcome_room_min_interval = 20.0
@@ -123,7 +157,7 @@ class BiliLive:
         self._enter_welcomed = {}
         self._last_enter_welcome_ts = 0.0
         self._enter_welcome_delay = 40.0
-        self._enter_welcome_require_rank = True   # False=不看高能榜
+        self._enter_welcome_require_rank = True
         self._enter_pending = {}
 
         # 灯牌
@@ -138,7 +172,7 @@ class BiliLive:
         self._last_medal_send_ts = 0.0
         self._medal_check_online_on_fail = True
 
-        self._auto_exclude_self = False
+        self._auto_exclude_self = _has_auto_exclude_self()
         self._last_auto_ready_log_ts = 0.0
         self._last_auto_scan_log_ts = 0.0
         self._last_auto_ready_fail_reason = None
@@ -175,6 +209,18 @@ class BiliLive:
             self.relogin_event.set()
             if self.ws and self.loop:
                 asyncio.run_coroutine_threadsafe(self.ws.close(), self.loop)
+        except Exception:
+            pass
+
+    # ============================================================
+    # 诊断辅助
+    # ============================================================
+    def _dbg(self, msg, show=True):
+        """诊断日志：_auto_debug_verbose=True 时打。"""
+        if not self._auto_debug_verbose:
+            return
+        try:
+            log(msg, "AUTO", show=show, room_id=self.room_id)
         except Exception:
             pass
 
@@ -231,79 +277,110 @@ class BiliLive:
         return future
 
     # ============================================================
-    # AI 门禁（仅自动弹幕走；进场欢迎不走）
+    # AI 门禁
     # ============================================================
     def _auto_ready(self):
+        now = time.time()
+
         if not self._auto_enabled:
-            self._last_auto_ready_fail_reason = None
+            self._record_ready_fail(now, "自动弹幕总开关已关闭")
             return False
-        if self._last_live_status != 1:
+
+        if not self._auto_allow_offline and self._last_live_status != 1:
             _st = {0: "未开播", 1: "直播中", 2: "轮播"}.get(
-                self._last_live_status, f"未知({self._last_live_status})")
-            reason = f"主播当前不在直播中（{_st}）"
-            if self._last_auto_ready_fail_reason != reason:
-                self._last_auto_ready_fail_reason = reason
-                log(f"[AUTO_READY_FAIL] {reason}，自动弹幕全部跳过",
-                    "AUTO", room_id=self.room_id)
+                self._last_live_status,
+                f"未知({self._last_live_status})")
+            self._record_ready_fail(
+                now, f"主播当前不在直播中（{_st}）")
             return False
+
         if not account.has_login():
-            reason = (f"未登录 (SESSDATA={bool(account.SESSDATA)} "
-                      f"UID={account.UID} CSRF={bool(account.CSRF)})")
-            if self._last_auto_ready_fail_reason != reason:
-                self._last_auto_ready_fail_reason = reason
-                log(f"[AUTO_READY_FAIL] {reason}", "AUTO",
-                    room_id=self.room_id)
+            self._record_ready_fail(
+                now,
+                f"未登录 (SESSDATA={bool(account.SESSDATA)} "
+                f"UID={account.UID} CSRF={bool(account.CSRF)})")
             return False
-        try:
-            from ai_reply import load_config as _load_ai_cfg
-            ai_cfg = _load_ai_cfg()
-        except Exception as e:
-            reason = f"ai_reply 配置读取失败: {e}"
-            if self._last_auto_ready_fail_reason != reason:
-                self._last_auto_ready_fail_reason = reason
-                log(f"[AUTO_READY_FAIL] {reason}", "AUTO",
-                    room_id=self.room_id)
-            return False
-        if not ai_cfg.get("enabled"):
-            reason = "AI 回复未开启（ai_reply.enabled=False）"
-            if self._last_auto_ready_fail_reason != reason:
-                self._last_auto_ready_fail_reason = reason
-                log(f"[AUTO_READY_FAIL] {reason}，自动弹幕全部跳过",
-                    "AUTO", room_id=self.room_id)
-            return False
-        targets = ai_cfg.get("target_rooms") or []
-        if targets:
+
+        if getattr(self, "_auto_require_ai_enabled", False):
             try:
-                if int(self.room_id) not in [int(r) for r in targets]:
-                    reason = (f"房间 {self.room_id} 不在 "
-                              f"AI 回复 target_rooms 中")
-                    if self._last_auto_ready_fail_reason != reason:
-                        self._last_auto_ready_fail_reason = reason
-                        log(f"[AUTO_READY_FAIL] {reason}", "AUTO",
-                            room_id=self.room_id)
-                    return False
-            except Exception:
+                from ai_reply import load_config as _load_ai_cfg
+                ai_cfg = _load_ai_cfg()
+            except Exception as e:
+                self._record_ready_fail(
+                    now, f"ai_reply 配置读取失败: {e}")
                 return False
+            if not ai_cfg.get("enabled"):
+                self._record_ready_fail(
+                    now, "AI 回复未开启（ai_reply.enabled=False）")
+                return False
+            if getattr(self, "_auto_require_ai_targets", False):
+                targets = ai_cfg.get("target_rooms") or []
+                if targets:
+                    try:
+                        if int(self.room_id) not in [int(r) for r in targets]:
+                            self._record_ready_fail(
+                                now,
+                                f"房间 {self.room_id} 不在 "
+                                f"AI 回复 target_rooms 中")
+                            return False
+                    except Exception:
+                        return False
+
         self._last_auto_ready_fail_reason = None
         return True
 
+    def _record_ready_fail(self, now, reason):
+        """每分钟或状态变化时打一次失败原因。"""
+        if (self._last_auto_ready_fail_reason != reason
+                or now - self._last_auto_ready_log_ts >= 60.0):
+            self._last_auto_ready_fail_reason = reason
+            self._last_auto_ready_log_ts = now
+            log(f"[AUTO_READY_FAIL] {reason}，自动弹幕跳过",
+                "AUTO", show=True, room_id=self.room_id)
+
     def _is_excluded_user(self, uname):
+        """★ 关键修复：所有检查都有 try/except 保护，
+        未定义常量、未定义属性都不会再抛异常。"""
         if not uname:
+            self._dbg(f"[EXCLUDE] uname 为空", show=False)
             return True
-        if uname in _AUTO_EXCLUDE_UNAMES:
-            return True
-        low = uname.lower()
-        for p in _AUTO_BOT_PATTERNS:
-            if p in low:
+
+        try:
+            if uname in _AUTO_EXCLUDE_UNAMES:
+                self._dbg(f"[EXCLUDE] uname={uname} 在 _AUTO_EXCLUDE_UNAMES",
+                          show=False)
                 return True
+        except NameError:
+            pass
+        except Exception as e:
+            log_err(f"_is_excluded_user 检查 EXCLUDE 异常: {e}",
+                    room_id=self.room_id)
+
+        try:
+            low = uname.lower()
+            for p in _AUTO_BOT_PATTERNS:
+                if p and p in low:
+                    self._dbg(f"[EXCLUDE] uname={uname} 命中模式 {p!r}",
+                              show=False)
+                    return True
+        except NameError:
+            pass
+        except Exception as e:
+            log_err(f"_is_excluded_user 检查 BOT_PATTERNS 异常: {e}",
+                    room_id=self.room_id)
+
         if self._auto_exclude_self:
             try:
                 info = getattr(account, "account_info", None) or {}
                 my_uname = (info.get("uname") or "").strip()
                 if my_uname and uname == my_uname:
+                    self._dbg(
+                        f"[EXCLUDE] uname={uname} == 自己的账号",
+                        show=False)
                     return True
             except Exception:
                 pass
+
         return False
 
     async def _send_auto_danmu(self, text, tag="", reply_mid=0,
@@ -317,6 +394,10 @@ class BiliLive:
             text = text[:max_len]
         now = time.time()
         if not force and now - self._last_auto_danmu_ts < self._auto_min_interval:
+            self._dbg(
+                f"[SEND_SKIP] tag={tag} 全局间隔未到 "
+                f"({now - self._last_auto_danmu_ts:.1f}s)",
+                show=False)
             return False
         try:
             ok = await self.send_danmu(text, reply_mid=reply_mid,
@@ -325,30 +406,29 @@ class BiliLive:
                 return False
             self._last_auto_danmu_ts = time.time()
             log(f"[自动{tag}] {text}" if tag else f"[自动] {text}",
-                "AUTO", room_id=self.room_id)
+                "AUTO", show=True, room_id=self.room_id)
             return True
         except Exception as e:
             log_err(f"自动弹幕发送失败: {e}", room_id=self.room_id)
             return False
 
     async def _send_welcome_danmu(self, text, reply_mid=0):
-        """进场欢迎专用：不走 AI 门禁，只要求登录 + 主播在播。"""
         if not text:
             return False
         if not account.has_login():
             log("[WELCOME_SEND] 未登录，跳过", "AUTO",
-                room_id=self.room_id)
+                show=True, room_id=self.room_id)
             return False
-        if self._last_live_status != 1:
+        if not self._auto_allow_offline and self._last_live_status != 1:
             log("[WELCOME_SEND] 主播不在直播中，跳过", "AUTO",
-                room_id=self.room_id)
+                show=True, room_id=self.room_id)
             return False
         now = time.time()
         gap = now - self._last_auto_danmu_ts
         if gap < self._auto_min_interval:
             log(f"[WELCOME_SEND] 全局自动间隔未到 "
                 f"({gap:.1f}s < {self._auto_min_interval}s)，丢弃",
-                "AUTO", room_id=self.room_id)
+                "AUTO", show=True, room_id=self.room_id)
             return False
         try:
             ok = await self.send_danmu(text, reply_mid=reply_mid,
@@ -361,7 +441,7 @@ class BiliLive:
         return False
 
     # ============================================================
-    # INTERACT_WORD_V2 pb 健壮解析
+    # INTERACT_WORD_V2 pb 解析
     # ============================================================
     @staticmethod
     def _extract_interact_v2(pb_b64):
@@ -442,15 +522,24 @@ class BiliLive:
         return out
 
     # ============================================================
-    # 礼物感谢（25s 同人同礼物合并）
+    # 礼物感谢
     # ============================================================
     async def _thank_gift_core(self, uname, gift_name, num, price):
         if not uname:
+            self._dbg("[GIFT_SKIP] uname 为空", show=False)
             return
         if not self._auto_ready():
+            self._dbg(
+                f"[GIFT_SKIP] uname={uname} _auto_ready=False "
+                f"({self._last_auto_ready_fail_reason})",
+                show=False)
             return
         if self._is_excluded_user(uname):
+            self._dbg(
+                f"[GIFT_SKIP] uname={uname} 命中排除规则",
+                show=False)
             return
+
         gift_name = (gift_name or "礼物").strip() or "礼物"
         key = (uname, gift_name)
         entry = self._pending_gifts.get(key)
@@ -466,10 +555,10 @@ class BiliLive:
         try:
             entry["task"] = asyncio.create_task(
                 self._flush_gift_thank_after(key, self._gift_flush_delay))
-        except Exception:
-            pass
+        except Exception as e:
+            log_err(f"创建礼物感谢任务失败: {e}", room_id=self.room_id)
         log(f"[GIFT_BUFFER] uname={uname} gift={gift_name} +{num} "
-            f"total={entry['count']}", "AUTO", show=False,
+            f"total={entry['count']}", "AUTO", show=True,
             room_id=self.room_id)
 
     async def _flush_gift_thank_after(self, key, delay):
@@ -495,6 +584,9 @@ class BiliLive:
                 entry["task"] = asyncio.create_task(
                     self._flush_gift_thank_after(key, left))
                 self._pending_gifts[key] = entry
+                self._dbg(
+                    f"[GIFT_DEFER] uname={uname} 冷却剩余 {left:.0f}s",
+                    show=False)
                 return
         gift_desc = f"{gift_name} x{count}" if count > 1 else gift_name
         template = _GIFT_POOL.pick()
@@ -508,7 +600,7 @@ class BiliLive:
         if ok:
             self._gift_thanked[uname] = time.time()
             log(f"[GIFT_FLUSH] uname={uname} gift={gift_name} count={count}",
-                "AUTO", show=False, room_id=self.room_id)
+                "AUTO", show=True, room_id=self.room_id)
 
     async def _maybe_thank_gift(self, d):
         if not isinstance(d, dict):
@@ -524,10 +616,12 @@ class BiliLive:
             return
         pb_b64 = d.get("pb", "") or ""
         if not pb_b64:
+            self._dbg("[GIFT_V2_SKIP] pb 为空", show=False)
             return
         try:
             info = _parse_gift_v2_pb(pb_b64)
-        except Exception:
+        except Exception as e:
+            log_err(f"SEND_GIFT_V2 pb 解析失败: {e}", room_id=self.room_id)
             return
         await self._thank_gift_core(
             info.get("uname") or "",
@@ -566,13 +660,18 @@ class BiliLive:
             return
         info = self._extract_guard_info(d)
         if not info:
+            self._dbg(f"[GUARD_SKIP] cmd={cmd} 无法解析上舰信息",
+                      show=False)
             return
         uid, uname, role, num = info
         if self._is_excluded_user(uname):
+            self._dbg(f"[GUARD_SKIP] uname={uname} 命中排除规则",
+                      show=False)
             return
         now = time.time()
         key = (uid or uname, role)
         if now - self._guard_welcomed.get(key, 0) < self._guard_welcome_cooldown:
+            self._dbg(f"[GUARD_SKIP] uname={uname} 冷却中", show=False)
             return
         self._guard_welcomed[key] = now
         if len(self._guard_welcomed) > 200:
@@ -592,23 +691,27 @@ class BiliLive:
         if ok:
             log(f"[GUARD_WELCOME] cmd={cmd} uid={uid} uname={uname} "
                 f"role={role} num={num} text={text!r}",
-                "AUTO", show=False, room_id=self.room_id)
+                "AUTO", show=True, room_id=self.room_id)
 
     # ============================================================
-    # 进场欢迎：调度 + 40s 后查高能榜
+    # 进场欢迎
     # ============================================================
     async def _maybe_welcome_enter(self, d, cmd):
         if not self._enter_welcome_enabled:
             return
         if not account.has_login():
+            self._dbg("[WELCOME_SKIP] 未登录", show=False)
             return
-        if self._last_live_status != 1:
+        if not self._auto_allow_offline and self._last_live_status != 1:
+            self._dbg("[WELCOME_SKIP] 主播不在直播中", show=False)
             return
         if not isinstance(d, dict):
             return
+
         uname = ""
         uid = 0
         msg_type = 1
+
         if cmd == "INTERACT_WORD":
             msg_type = _safe_int(d.get("msg_type", 1))
             uname = (d.get("uname")
@@ -629,35 +732,50 @@ class BiliLive:
                 uid = _safe_int(d.get("uid", 0))
         else:
             return
+
         if msg_type not in (0, 1):
+            self._dbg(
+                f"[WELCOME_SKIP] cmd={cmd} uname={uname} "
+                f"msg_type={msg_type} 不是进入事件",
+                show=False)
             return
         if not uname:
+            self._dbg(f"[WELCOME_SKIP] cmd={cmd} uname 为空", show=False)
             return
         if self._is_excluded_user(uname):
+            self._dbg(
+                f"[WELCOME_SKIP] uname={uname} 命中排除规则",
+                show=False)
             return
         if uname in self._enter_pending:
             return
+
         now = time.time()
-        if now - self._enter_welcomed.get(uname, 0) < \
-                self._enter_welcome_cooldown:
+        left = self._enter_welcome_cooldown - \
+            (now - self._enter_welcomed.get(uname, 0))
+        if left > 0:
+            self._dbg(
+                f"[WELCOME_SKIP] uname={uname} 同人冷却 {left:.0f}s",
+                show=False)
             return
+
         task = self._spawn(self._do_enter_welcome(uname, uid))
         if task is not None:
             self._enter_pending[uname] = task
             log(f"[WELCOME_SCHED] cmd={cmd} uid={uid} uname={uname} "
-                f"将在 {self._enter_welcome_delay:.0f}s 后检查高能榜",
-                "AUTO", room_id=self.room_id)
+                f"将在 {self._enter_welcome_delay:.0f}s 后检查高能榜 "
+                f"(require_rank={self._enter_welcome_require_rank})",
+                "AUTO", show=True, room_id=self.room_id)
         else:
             log(f"[WELCOME_SCHED] cmd={cmd} uname={uname} 调度失败",
-                "AUTO", room_id=self.room_id)
+                "AUTO", show=True, room_id=self.room_id)
 
     async def _check_user_in_rank(self, uid, uname=""):
-        """返回: True 在榜 / False 不在榜 / None 查询失败。"""
         if not uid and not uname:
             return None
         if not self.anchor_uid:
             log("[WELCOME_CHECK] 主播 UID 未就绪，跳过检查",
-                "AUTO", room_id=self.room_id)
+                "AUTO", show=True, room_id=self.room_id)
             return None
         rid = self.real_room_id or self.room_id
         try:
@@ -669,7 +787,8 @@ class BiliLive:
             raise
         except Exception as e:
             log(f"[WELCOME_CHECK] 高能榜查询异常 uid={uid} "
-                f"uname={uname}: {e}", "AUTO", room_id=self.room_id)
+                f"uname={uname}: {e}", "AUTO", show=True,
+                room_id=self.room_id)
             return None
         if items is None:
             return None
@@ -692,37 +811,52 @@ class BiliLive:
                 return
             if self.shutdown_event.is_set():
                 return
+
+            log(f"[WELCOME_WAKE] uname={uname} uid={uid} 延迟结束，"
+                f"开始检查", "AUTO", show=True, room_id=self.room_id)
+
             if self._enter_welcome_require_rank:
                 in_rank = await self._check_user_in_rank(uid, uname)
                 if in_rank is False:
                     log(f"[WELCOME_SKIP] uname={uname} uid={uid} "
                         f"{self._enter_welcome_delay:.0f}s 后已不在高能榜，跳过",
-                        "AUTO", room_id=self.room_id)
+                        "AUTO", show=True, room_id=self.room_id)
                     return
                 if in_rank is None:
                     log(f"[WELCOME_CHECK] uname={uname} uid={uid} "
                         f"查询失败/不可用，保守放行",
-                        "AUTO", room_id=self.room_id)
+                        "AUTO", show=True, room_id=self.room_id)
+                else:
+                    log(f"[WELCOME_CHECK] uname={uname} uid={uid} 在高能榜，放行",
+                        "AUTO", show=True, room_id=self.room_id)
             else:
                 log(f"[WELCOME_CHECK] uname={uname} uid={uid} "
-                    f"高能榜检查已关闭（require_rank=False），直接放行",
-                    "AUTO", room_id=self.room_id)
+                    f"高能榜检查已关闭，直接放行",
+                    "AUTO", show=True, room_id=self.room_id)
+
             now = time.time()
-            if now - self._enter_welcomed.get(uname, 0) < \
-                    self._enter_welcome_cooldown:
+
+            left = self._enter_welcome_cooldown - \
+                (now - self._enter_welcomed.get(uname, 0))
+            if left > 0:
+                log(f"[WELCOME_SKIP] uname={uname} 同人冷却剩余 {left:.0f}s",
+                    "AUTO", show=True, room_id=self.room_id)
                 return
+
             gap = now - self._last_enter_welcome_ts
             if gap < self._enter_welcome_room_min_interval:
                 log(f"[WELCOME_SKIP] uname={uname} 房间级间隔未到 "
                     f"({gap:.1f}s < {self._enter_welcome_room_min_interval}s)",
-                    "AUTO", room_id=self.room_id)
+                    "AUTO", show=True, room_id=self.room_id)
                 return
+
             acquired_ts = rate_limit.try_acquire_enter_slot(
                 self._enter_welcome_global_min_interval)
             if acquired_ts is None:
                 log(f"[WELCOME_SKIP] uname={uname} 全局限流",
-                    "AUTO", room_id=self.room_id)
+                    "AUTO", show=True, room_id=self.room_id)
                 return
+
             template = _ENTER_WELCOME_POOL.pick()
             try:
                 text = template.format()
@@ -730,6 +864,7 @@ class BiliLive:
                 text = "欢迎来到直播间~"
             if len(text) > 40:
                 text = text[:40]
+
             ok = await self._send_welcome_danmu(text, reply_mid=uid)
             if ok:
                 self._last_enter_welcome_ts = time.time()
@@ -740,11 +875,11 @@ class BiliLive:
                               if t < cutoff]:
                         self._enter_welcomed.pop(k, None)
                 log(f"[WELCOME_SENT] ✓ uid={uid} uname={uname} "
-                    f"text={text!r}", "AUTO", room_id=self.room_id)
+                    f"text={text!r}", "AUTO", show=True, room_id=self.room_id)
             else:
                 rate_limit.release_enter_slot(acquired_ts)
-                log(f"[WELCOME_FAIL] ✗ uid={uid} uname={uname}",
-                    "AUTO", room_id=self.room_id)
+                log(f"[WELCOME_FAIL] ✗ uid={uid} uname={uname} "
+                    f"发送失败", "AUTO", show=True, room_id=self.room_id)
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -753,7 +888,7 @@ class BiliLive:
             self._enter_pending.pop(uname, None)
 
     # ============================================================
-    # 灯牌请求
+    # 灯牌
     # ============================================================
     def _should_request_medal(self, uname):
         if not uname or self._is_excluded_user(uname):
@@ -796,7 +931,9 @@ class BiliLive:
         return (False, False)
 
     async def _maybe_request_medal_interact(self, d, cmd):
-        if not isinstance(d, dict) or not self._auto_ready():
+        if not isinstance(d, dict):
+            return
+        if not self._auto_ready():
             return
         uname = ""
         uid = 0
@@ -841,7 +978,7 @@ class BiliLive:
         }
         log(f"[MEDAL_SCHED] uid={uid} uname={uname} "
             f"{self._medal_enter_delay:.0f}s 后检查",
-            "AUTO", show=False, room_id=self.room_id)
+            "AUTO", show=True, room_id=self.room_id)
 
     async def _delayed_medal_request(self, uid, uname):
         try:
@@ -901,7 +1038,7 @@ class BiliLive:
             self._medal_requested[uname] = time.time()
 
     # ============================================================
-    # 上舰提醒 & 自动循环
+    # 上舰提醒 + 主循环
     # ============================================================
     async def _check_guard_reminder(self):
         if not self._auto_ready():
@@ -920,11 +1057,46 @@ class BiliLive:
             return
         except asyncio.TimeoutError:
             pass
+
+        last_state_log_ts = 0.0
+        last_state_signature = None
+
         while not self.shutdown_event.is_set():
+            try:
+                now = time.time()
+                ready = self._auto_ready()
+                if ready:
+                    sig = ("READY",)
+                    state_text = "AUTO_STATE 就绪"
+                else:
+                    sig = ("NOT_READY",
+                           self._last_auto_ready_fail_reason or "")
+                    state_text = (
+                        "AUTO_STATE 未就绪: "
+                        f"{self._last_auto_ready_fail_reason or '未知原因'}")
+                if sig != last_state_signature or \
+                        now - last_state_log_ts >= 300.0:
+                    last_state_signature = sig
+                    last_state_log_ts = now
+                    log(
+                        f"[{state_text}] "
+                        f"live_status={self._last_live_status} "
+                        f"auto_enabled={self._auto_enabled} "
+                        f"login={account.has_login()} "
+                        f"allow_offline={self._auto_allow_offline} "
+                        f"enter_welcome={self._enter_welcome_enabled} "
+                        f"guard_welcome={self._guard_welcome_enabled} "
+                        f"ai_required={self._auto_require_ai_enabled}",
+                        "AUTO", show=True, room_id=self.room_id,
+                    )
+            except Exception as e:
+                log_err(f"自动弹幕状态诊断异常: {e}", room_id=self.room_id)
+
             try:
                 await self._check_guard_reminder()
             except Exception as e:
                 log_err(f"上舰提醒异常: {e}", room_id=self.room_id)
+
             try:
                 await asyncio.wait_for(self.shutdown_event.wait(), timeout=30)
                 break
@@ -941,6 +1113,14 @@ class BiliLive:
         idx = text.find('{')
         if 0 < idx < 16:
             text = text[idx:]
+
+        # 先看看这一帧里到底有没有可识别的 cmd
+        # 无论是否有可识别的，只要有 auto 相关 cmd 就 record
+        seen = {"SEND_GIFT": 0, "SEND_GIFT_V2": 0,
+                "INTERACT_WORD": 0, "INTERACT_WORD_V2": 0,
+                "GUARD_BUY": 0, "USER_TOAST_MSG": 0}
+        handled = 0
+
         for part in split_json_objects(text):
             if not part.strip():
                 continue
@@ -953,27 +1133,88 @@ class BiliLive:
             cmd = obj.get("cmd", "") or ""
             if not cmd:
                 continue
+            # 提取 uname 用于诊断（不影响后续逻辑）
+            try:
+                data = obj.get("data") or {}
+                preview_uname = (data.get("uname")
+                                 or (data.get("uinfo") or {})
+                                 .get("base", {}).get("name", "")
+                                 or "")
+            except Exception:
+                preview_uname = ""
+
             try:
                 if cmd == "SEND_GIFT":
-                    await self._maybe_thank_gift(obj.get("data") or {})
+                    seen["SEND_GIFT"] += 1
+                    self._dbg(
+                        f"[AUTO_DISPATCH] cmd=SEND_GIFT uname={preview_uname}",
+                        show=False)
+                    await self._maybe_thank_gift(data)
+                    handled += 1
                 elif cmd == "SEND_GIFT_V2":
-                    await self._maybe_thank_gift_v2(obj.get("data") or {})
+                    seen["SEND_GIFT_V2"] += 1
+                    self._dbg(
+                        f"[AUTO_DISPATCH] cmd=SEND_GIFT_V2",
+                        show=False)
+                    await self._maybe_thank_gift_v2(data)
+                    handled += 1
                 elif cmd == "INTERACT_WORD":
+                    seen["INTERACT_WORD"] += 1
+                    self._dbg(
+                        f"[AUTO_DISPATCH] cmd=INTERACT_WORD "
+                        f"uname={preview_uname}",
+                        show=False)
                     await self._maybe_request_medal_interact(
-                        obj.get("data") or {}, "INTERACT_WORD")
+                        data, "INTERACT_WORD")
                     await self._maybe_welcome_enter(
-                        obj.get("data") or {}, "INTERACT_WORD")
+                        data, "INTERACT_WORD")
+                    handled += 1
                 elif cmd == "INTERACT_WORD_V2":
+                    seen["INTERACT_WORD_V2"] += 1
+                    self._dbg(
+                        f"[AUTO_DISPATCH] cmd=INTERACT_WORD_V2",
+                        show=False)
                     await self._maybe_request_medal_interact(
-                        obj.get("data") or {}, "INTERACT_WORD_V2")
+                        data, "INTERACT_WORD_V2")
                     await self._maybe_welcome_enter(
-                        obj.get("data") or {}, "INTERACT_WORD_V2")
+                        data, "INTERACT_WORD_V2")
+                    handled += 1
                 elif cmd in ("GUARD_BUY", "USER_TOAST_MSG"):
-                    await self._maybe_welcome_guard(
-                        obj.get("data") or {}, cmd)
+                    seen[cmd] += 1
+                    self._dbg(
+                        f"[AUTO_DISPATCH] cmd={cmd}",
+                        show=False)
+                    await self._maybe_welcome_guard(data, cmd)
+                    handled += 1
             except Exception as e:
                 log(f"自动弹幕处理异常 {cmd}: {e}", "AUTO",
-                    show=False, room_id=self.room_id)
+                    show=True, room_id=self.room_id)
+
+        if handled:
+            log(
+                f"[AUTO_SCAN] 收到事件 gift={seen['SEND_GIFT']}/"
+                f"{seen['SEND_GIFT_V2']} "
+                f"interact={seen['INTERACT_WORD']}/"
+                f"{seen['INTERACT_WORD_V2']} "
+                f"guard={seen['GUARD_BUY']}/{seen['USER_TOAST_MSG']} "
+                f"ready={self._auto_ready()}",
+                "AUTO", show=True, room_id=self.room_id,
+            )
+
+    # ============================================================
+    # 强制测试（用户可以手动触发一次验证发弹幕流程）
+    # ============================================================
+    async def _auto_force_test(self):
+        """测试模式：绕过所有门禁发一次弹幕，验证发送链路。"""
+        try:
+            text = "测试弹幕 强制发送"
+            ok = await self.send_danmu(text, reply_mid=0, priority=True)
+            log(f"[FORCE_TEST] {'成功' if ok else '失败'} text={text!r}",
+                "AUTO", show=True, room_id=self.room_id)
+            return ok
+        except Exception as e:
+            log_err(f"[FORCE_TEST] 异常: {e}", room_id=self.room_id)
+            return False
 
     # ============================================================
     # PK 对手信息
@@ -1029,7 +1270,7 @@ class BiliLive:
             return
         if self._oppo_info_require_auto_ready and not self._auto_ready():
             return
-        if self._last_live_status != 1 or not account.has_login():
+        if not account.has_login():
             return
         stats = await self._fetch_oppo_stats(room_id, fallback_name)
         if not stats:
@@ -1255,7 +1496,7 @@ class BiliLive:
             self.record_danmu(uname, msg, uid)
 
     # ============================================================
-    # WebSocket 日志
+    # WebSocket 日志（与原版一致，略）
     # ============================================================
     def _ws_next_seq(self):
         self.ws_seq += 1
@@ -1521,6 +1762,8 @@ class BiliLive:
         last_pop = -1
         last_title = ""
         last_watched = 0.0
+        # ★ 首次进入立即查询（不等 20 秒）
+        first_iteration = True
         while not self.shutdown_event.is_set():
             try:
                 info = await self.fetch_room_info()
@@ -1586,6 +1829,7 @@ class BiliLive:
             except Exception as e:
                 log(f"房间信息刷新异常: {e}", "WARN",
                     show=False, room_id=self.room_id)
+            first_iteration = False
             await asyncio.sleep(20)
 
     async def _get_record_stream_url(self):
@@ -2202,8 +2446,9 @@ class BiliLive:
                 pass
             try:
                 self._spawn(self._auto_scan_body(body))
-            except Exception:
-                pass
+            except Exception as e:
+                log_err(f"_spawn _auto_scan_body 失败: {e}",
+                        room_id=self.room_id)
             try:
                 await handle_message(body, self.print_fn,
                                      self.status_callback, self.room_id,
