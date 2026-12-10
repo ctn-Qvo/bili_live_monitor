@@ -1,15 +1,24 @@
 # -*- coding: utf-8 -*-
 """AI 自动回复配置对话框（tkinter，多 API 端点 + 模型列表自动读取）
 
-功能：
-  - 多 API 端点管理（新增 / 删除 / 启用开关）
-  - 点击「读取模型」→ 调 GET /v1/models，自动填模型下拉
-  - 全局参数：温度 / max_tokens / 概率 / 冷却 / 字数 / 上下文 / 触发 / 房间 / 人设
-  - 「测试连接」逐个端点测试，逐行显示结果
-  - 「保存并应用」立即生效
+修复（本次）：
+- 读取模型 / 测试连接：后台线程不再直接调 Tkinter 的 after，
+  改为后台线程只写结果 dict，主线程用 win.after 轮询，彻底消除
+  「后台线程跨线程操作 Tk → 回调被静默吞掉 / RuntimeError」的问题。
+- 读取模型 30 秒兜底、测试连接 60 秒兜底，卡死也会明确提示超时。
+- 后台线程显式 asyncio.set_event_loop(loop)，避免个别 SDK 拿错 loop。
+- _on_models_fetched 用 configure(values=...) 设置下拉项，兼容性更好。
+
+其他保留：
+- 打开时先 invalidate_cache()，确保读到 ai_reply_config.json 最新内容。
+- 所有默认值统一从 ai_reply._DEFAULT_CONFIG 读取，避免与后端漂移。
+- context_size / trigger_only_on 默认值与后端一致。
+- 保存后立刻 load_config 校验，确保写入成功。
+- 提示文案不含表情符号（✅ ❌ ⚠️），改为纯文字。
 """
 import asyncio
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -30,31 +39,42 @@ from .safe_mixin import _SafeToplevelMixin
 
 
 class AIConfigDialog(_SafeToplevelMixin):
+    # 后台任务兜底超时（秒）
+    FETCH_MODELS_TIMEOUT = 30
+    TEST_CONNECTION_TIMEOUT = 60
+
     def __init__(self, parent, on_saved=None):
         self.destroyed = False
         self._on_saved_cb = on_saved
         self._endpoint_cards = []
 
-        # ---------- 读配置 ----------
+        # ---------- 读配置（强制读最新） ----------
         try:
             from ai_reply import (
-                load_config, get_available_rooms,
-                pick_model, _DEFAULT_PERSONA,
+                load_config, get_available_rooms, pick_model,
+                invalidate_cache, _DEFAULT_PERSONA, _DEFAULT_CONFIG,
             )
+            invalidate_cache()          # 忽略旧缓存，强制读盘
             _cfg = load_config()
             _avail_rooms = get_available_rooms()
-            self._pick_model = staticmethod(pick_model)
+            self._pick_model = pick_model
             self._default_persona = _DEFAULT_PERSONA
+            self._defaults = dict(_DEFAULT_CONFIG)
         except Exception as e:
             log_err(f"加载 AI 配置失败: {e}")
             _cfg = {}
             _avail_rooms = []
             self._pick_model = lambda ep: ep.get("current_model", "")
             self._default_persona = ""
+            self._defaults = {}
 
-        # 房间勾选状态
+        # 用后端默认值做 fallback，保证 UI 与后端字段一致
+        self._cfg = dict(self._defaults)
+        self._cfg.update(_cfg or {})
+
+        # ---------- 房间勾选状态 ----------
         _targets = []
-        for r in (_cfg.get("target_rooms") or []):
+        for r in (self._cfg.get("target_rooms") or []):
             try:
                 _targets.append(int(r))
             except Exception:
@@ -87,7 +107,8 @@ class AIConfigDialog(_SafeToplevelMixin):
             anchor=tk.W, padx=20, pady=(0, 8))
 
         # 总开关
-        self._enable_var = tk.BooleanVar(value=bool(_cfg.get("enabled")))
+        self._enable_var = tk.BooleanVar(
+            value=bool(self._cfg.get("enabled")))
         row0 = tk.Frame(self.win, bg=BG_MAIN)
         row0.pack(fill=tk.X, padx=20, pady=(0, 6))
         tk.Checkbutton(
@@ -140,8 +161,8 @@ class AIConfigDialog(_SafeToplevelMixin):
         self._ep_container = tk.Frame(self._inner, bg=BG_MAIN)
         self._ep_container.pack(fill=tk.X, padx=0, pady=(0, 8))
 
-        # 加载已有端点
-        _eps = _cfg.get("api_endpoints") or []
+        # 加载已有端点（配置里为空时给个占位默认）
+        _eps = self._cfg.get("api_endpoints") or []
         if not _eps:
             _eps = [{
                 "api_base": "https://api.deepseek.com/v1",
@@ -153,34 +174,35 @@ class AIConfigDialog(_SafeToplevelMixin):
                 self._add_endpoint_card(ep)
         self._renumber_cards()
 
-        # ---------- 全局参数 ----------
+        # ---------- 全局参数（默认值全部从 _defaults 取） ----------
         tk.Label(self._inner, text="全局参数", fg=FG_SUB, bg=BG_MAIN,
                  font=FONT_HEAD).pack(anchor=tk.W, padx=4, pady=(8, 2))
 
         self._temp_spin = self._add_spin(
             self._inner, "温度", 0.0, 2.0, 0.1,
-            float(_cfg.get("temperature", 0.9)))
+            self._cfg_num("temperature", float, 0.9))
         self._max_tokens_spin = self._add_spin(
             self._inner, "max_tokens", 10, 2000, 10,
-            int(_cfg.get("max_tokens", 80)))
+            self._cfg_num("max_tokens", int, 80))
         self._prob_spin = self._add_spin(
             self._inner, "回复概率", 0.0, 1.0, 0.05,
-            float(_cfg.get("reply_probability", 0.3)))
+            self._cfg_num("reply_probability", float, 0.3))
         self._min_interval_spin = self._add_spin(
             self._inner, "最小间隔(秒)", 0, 3600, 5,
-            int(_cfg.get("min_interval", 60)))
+            self._cfg_num("min_interval", int, 60))
         self._max_per_hour_spin = self._add_spin(
             self._inner, "每小时上限", 1, 200, 1,
-            int(_cfg.get("max_per_hour", 20)))
+            self._cfg_num("max_per_hour", int, 20))
         self._max_chars_spin = self._add_spin(
             self._inner, "字数上限", 5, 200, 1,
-            int(_cfg.get("max_chars", 40)))
+            self._cfg_num("max_chars", int, 40))
         self._ctx_spin = self._add_spin(
             self._inner, "上下文条数", 1, 100, 1,
-            int(_cfg.get("context_size", 15)))
+            self._cfg_num("context_size", int, 10))
 
-        # 触发事件
-        _trig = _cfg.get("trigger_only_on") or ["danmu"]
+        # 触发事件（默认值与后端一致）
+        _trig = self._cfg.get("trigger_only_on") or [
+            "danmu", "gift", "sc"]
         self._chk_danmu = tk.BooleanVar(value=("danmu" in _trig))
         self._chk_gift = tk.BooleanVar(value=("gift" in _trig))
         self._chk_sc = tk.BooleanVar(value=("sc" in _trig))
@@ -192,11 +214,11 @@ class AIConfigDialog(_SafeToplevelMixin):
         # 触发关键词 / SESSDATA
         self._kw_entry = self._add_entry(
             self._inner, "触发关键词",
-            ",".join(_cfg.get("trigger_keywords") or []),
+            ",".join(self._cfg.get("trigger_keywords") or []),
             ph="留空=不限制，多个用逗号分隔")
         self._sessdata_entry = self._add_entry(
             self._inner, "SESSDATA",
-            _cfg.get("sessdata", ""),
+            self._cfg.get("sessdata", ""),
             show="●", ph="留空=自动从账号模块读取")
 
         # ---------- 目标房间 ----------
@@ -247,7 +269,7 @@ class AIConfigDialog(_SafeToplevelMixin):
             relief=tk.FLAT, bd=0, padx=8, pady=6)
         self._persona_text.pack(fill=tk.X)
         self._persona_text.insert(
-            "1.0", _cfg.get("persona") or self._default_persona)
+            "1.0", self._cfg.get("persona") or self._default_persona)
 
         # ---------- 底部按钮 ----------
         bar = tk.Frame(self.win, bg=BG_MAIN)
@@ -299,6 +321,16 @@ class AIConfigDialog(_SafeToplevelMixin):
         self.win.protocol("WM_DELETE_WINDOW", self._close)
 
     # ============================================================
+    #  配置默认值辅助
+    # ============================================================
+    def _cfg_num(self, key, cast, fallback):
+        try:
+            return cast(self._cfg.get(
+                key, self._defaults.get(key, fallback)))
+        except Exception:
+            return fallback
+
+    # ============================================================
     #  端点卡片
     # ============================================================
     def _add_endpoint_card(self, ep_data):
@@ -311,7 +343,6 @@ class AIConfigDialog(_SafeToplevelMixin):
         frame.pack(fill=tk.X, padx=4, pady=4)
         card["frame"] = frame
 
-        # 第一行：编号 + 启用 + 删除
         top = tk.Frame(frame, bg=BG_CARD)
         top.pack(fill=tk.X, padx=10, pady=(8, 4))
 
@@ -320,7 +351,8 @@ class AIConfigDialog(_SafeToplevelMixin):
         idx_lbl.pack(side=tk.LEFT)
         card["index_label"] = idx_lbl
 
-        enable_var = tk.BooleanVar(value=bool(ep_data.get("enabled", True)))
+        enable_var = tk.BooleanVar(
+            value=bool(ep_data.get("enabled", True)))
         tk.Checkbutton(
             top, text="启用", variable=enable_var,
             bg=BG_CARD, fg=FG_MAIN, selectcolor=BG_INPUT,
@@ -338,7 +370,6 @@ class AIConfigDialog(_SafeToplevelMixin):
             font=FONT_TINY, relief=tk.FLAT, bd=0,
             padx=10, pady=2, cursor="hand2").pack(side=tk.RIGHT)
 
-        # 第二行：API Base
         row1 = tk.Frame(frame, bg=BG_CARD)
         row1.pack(fill=tk.X, padx=10, pady=2)
         tk.Label(row1, text="API Base", fg=FG_SUB, bg=BG_CARD,
@@ -348,7 +379,6 @@ class AIConfigDialog(_SafeToplevelMixin):
             ph="https://api.xxx.com/v1")
         card["base_entry"] = base_entry
 
-        # 第三行：API Key
         row2 = tk.Frame(frame, bg=BG_CARD)
         row2.pack(fill=tk.X, padx=10, pady=2)
         tk.Label(row2, text="API Key", fg=FG_SUB, bg=BG_CARD,
@@ -357,7 +387,6 @@ class AIConfigDialog(_SafeToplevelMixin):
             row2, ep_data.get("api_key", ""), show="●")
         card["key_entry"] = key_entry
 
-        # 第四行：模型 + 读取按钮
         row3 = tk.Frame(frame, bg=BG_CARD)
         row3.pack(fill=tk.X, padx=10, pady=2)
         tk.Label(row3, text="模型", fg=FG_SUB, bg=BG_CARD,
@@ -381,7 +410,6 @@ class AIConfigDialog(_SafeToplevelMixin):
             font=FONT_TINY, relief=tk.FLAT, bd=0,
             padx=10, pady=2, cursor="hand2").pack(side=tk.RIGHT)
 
-        # 第五行：状态
         status_lbl = tk.Label(frame, text="", fg=FG_DIM, bg=BG_CARD,
                               font=FONT_TINY, anchor=tk.W)
         status_lbl.pack(fill=tk.X, padx=10, pady=(0, 6))
@@ -418,6 +446,9 @@ class AIConfigDialog(_SafeToplevelMixin):
             except Exception:
                 pass
 
+    # ============================================================
+    #  读取模型（线程安全：后台只写 dict，主线程轮询）
+    # ============================================================
     def _on_fetch_models(self, card):
         base = self._entry_value(card["base_entry"])
         key = self._entry_value(card["key_entry"])
@@ -430,24 +461,62 @@ class AIConfigDialog(_SafeToplevelMixin):
                 text="请先填写 API Key", fg=BTN_DANGER)
             return
 
-        card["status_label"].config(text="正在读取模型列表…", fg=FG_SUB)
+        card["status_label"].config(
+            text="正在读取模型列表…", fg=FG_SUB)
 
-        def _do():
+        # 后台线程只写这个 dict，主线程轮询读取，避免跨线程操作 Tk
+        result = {"done": False, "ok": False, "data": None}
+
+        def _worker():
             try:
                 from ai_reply import fetch_models_from_api
                 loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)   # 显式设置，避免 SDK 拿错 loop
                 try:
                     ok, data = loop.run_until_complete(
                         fetch_models_from_api(base, key))
                 finally:
-                    loop.close()
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
             except Exception as e:
                 ok, data = False, f"异常: {e}"
-            self._safe_after(
-                0, lambda: self._on_models_fetched(card, ok, data))
+            result["ok"] = ok
+            result["data"] = data
+            result["done"] = True
 
-        threading.Thread(target=_do, daemon=True,
+        threading.Thread(target=_worker, daemon=True,
                          name="ai-fetch-models").start()
+
+        start = time.time()
+        timeout = self.FETCH_MODELS_TIMEOUT
+
+        def _poll():
+            if self.destroyed:
+                return
+            if result["done"]:
+                self._on_models_fetched(
+                    card, result["ok"], result["data"])
+                return
+            if time.time() - start > timeout:
+                try:
+                    card["status_label"].config(
+                        text=f"读取超时（>{timeout}s），"
+                             f"请检查网络、代理或 API Base 是否可达",
+                        fg=BTN_DANGER)
+                except Exception:
+                    pass
+                return
+            try:
+                self.win.after(100, _poll)
+            except Exception:
+                pass
+
+        try:
+            self.win.after(100, _poll)
+        except Exception:
+            pass
 
     def _on_models_fetched(self, card, ok, data):
         if self.destroyed:
@@ -455,20 +524,20 @@ class AIConfigDialog(_SafeToplevelMixin):
         if ok:
             card["models"] = list(data)
             try:
-                card["model_combo"]["values"] = card["models"]
+                card["model_combo"].configure(values=card["models"])
                 cur = card["model_var"].get().strip()
                 if not cur or cur not in card["models"]:
                     if card["models"]:
                         card["model_var"].set(card["models"][0])
                 card["status_label"].config(
-                    text=f"✅ 已读取 {len(card['models'])} 个模型",
+                    text=f"已读取 {len(card['models'])} 个模型",
                     fg=ACCENT)
             except Exception:
                 pass
         else:
             try:
                 card["status_label"].config(
-                    text=f"❌ {data}", fg=BTN_DANGER)
+                    text=f"读取失败: {data}", fg=BTN_DANGER)
             except Exception:
                 pass
 
@@ -606,20 +675,29 @@ class AIConfigDialog(_SafeToplevelMixin):
         return {
             "enabled": bool(self._enable_var.get()),
             "api_endpoints": endpoints,
-            "temperature": self._spin_val(self._temp_spin, float, 0.9),
-            "max_tokens": self._spin_val(self._max_tokens_spin, int, 80),
+            "temperature": self._spin_val(
+                self._temp_spin, float,
+                self._defaults.get("temperature", 0.9)),
+            "max_tokens": self._spin_val(
+                self._max_tokens_spin, int,
+                self._defaults.get("max_tokens", 80)),
             "target_rooms": checked_rooms,
             "persona": self._persona_text.get("1.0", tk.END).strip(),
             "reply_probability": self._spin_val(
-                self._prob_spin, float, 0.3),
+                self._prob_spin, float,
+                self._defaults.get("reply_probability", 0.3)),
             "min_interval": self._spin_val(
-                self._min_interval_spin, int, 60),
+                self._min_interval_spin, int,
+                self._defaults.get("min_interval", 60)),
             "max_per_hour": self._spin_val(
-                self._max_per_hour_spin, int, 20),
+                self._max_per_hour_spin, int,
+                self._defaults.get("max_per_hour", 20)),
             "max_chars": self._spin_val(
-                self._max_chars_spin, int, 40),
+                self._max_chars_spin, int,
+                self._defaults.get("max_chars", 40)),
             "context_size": self._spin_val(
-                self._ctx_spin, int, 15),
+                self._ctx_spin, int,
+                self._defaults.get("context_size", 10)),
             "trigger_only_on": trig,
             "trigger_keywords": [
                 x.strip() for x in
@@ -638,33 +716,74 @@ class AIConfigDialog(_SafeToplevelMixin):
         if self.destroyed:
             return
         new_cfg = self._collect()
-        if not any(ep.get("enabled") and ep.get("api_base") and ep.get("api_key")
-                   for ep in new_cfg.get("api_endpoints", [])):
+        if not any(
+            ep.get("enabled") and ep.get("api_base") and ep.get("api_key")
+            for ep in new_cfg.get("api_endpoints", [])
+        ):
             self._status_lbl.config(
-                text="❌ 没有启用且填写完整的 API 端点", fg=BTN_DANGER)
+                text="没有启用且填写完整的 API 端点", fg=BTN_DANGER)
             return
 
         try:
             self._btn_test.config(state=tk.DISABLED, text="测试中…")
-            self._status_lbl.config(text="正在逐个测试端点…", fg=FG_SUB)
+            self._status_lbl.config(
+                text="正在逐个测试端点…", fg=FG_SUB)
         except Exception:
             pass
 
-        def _do():
+        result = {"done": False, "ok": False, "msg": ""}
+
+        def _worker():
             try:
                 from ai_reply import ai_reply_manager
                 loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
                 try:
                     ok, msg = loop.run_until_complete(
                         ai_reply_manager.test_connection(new_cfg))
                 finally:
-                    loop.close()
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
             except Exception as e:
                 ok, msg = False, f"异常: {e}"
-            self._safe_after(0, lambda: self._on_test_done(ok, msg))
+            result["ok"] = ok
+            result["msg"] = msg
+            result["done"] = True
 
-        threading.Thread(target=_do, daemon=True,
+        threading.Thread(target=_worker, daemon=True,
                          name="ai-test").start()
+
+        start = time.time()
+        timeout = self.TEST_CONNECTION_TIMEOUT
+
+        def _poll():
+            if self.destroyed:
+                return
+            if result["done"]:
+                self._on_test_done(result["ok"], result["msg"])
+                return
+            if time.time() - start > timeout:
+                try:
+                    self._btn_test.config(
+                        state=tk.NORMAL, text="测试连接")
+                    self._status_lbl.config(
+                        text=f"测试超时（>{timeout}s），"
+                             f"请检查网络、代理或 API Base 是否可达",
+                        fg=WARN)
+                except Exception:
+                    pass
+                return
+            try:
+                self.win.after(100, _poll)
+            except Exception:
+                pass
+
+        try:
+            self.win.after(100, _poll)
+        except Exception:
+            pass
 
     def _on_test_done(self, ok, msg):
         if self.destroyed:
@@ -673,7 +792,7 @@ class AIConfigDialog(_SafeToplevelMixin):
             self._btn_test.config(state=tk.NORMAL, text="测试连接")
             color = ACCENT if ok else WARN
             self._status_lbl.config(
-                text=("✅ 全部通过\n" if ok else "⚠️ 部分失败\n") + msg,
+                text=("全部通过\n" if ok else "部分失败\n") + msg,
                 fg=color)
         except Exception:
             pass
@@ -682,15 +801,27 @@ class AIConfigDialog(_SafeToplevelMixin):
         if self.destroyed:
             return
         try:
-            from ai_reply import ai_reply_manager, load_config
+            from ai_reply import (
+                ai_reply_manager, load_config, invalidate_cache,
+            )
             new_cfg = self._collect()
             old_cfg = load_config()
             merged = dict(old_cfg)
             merged.update(new_cfg)
+
+            # 保存 + 应用
             ai_reply_manager.apply_config(merged)
-            log("AI 配置已保存", "AI", show=False)
+
+            # 立刻重新读盘校验，确保写盘成功
+            invalidate_cache()
+            verify = load_config()
+            if verify.get("enabled") != merged.get("enabled"):
+                raise RuntimeError("配置写入校验失败（enabled 不一致）")
+
+            log("AI 配置已保存并应用", "AI", show=False)
             try:
-                self._status_lbl.config(text="已保存并应用", fg=ACCENT)
+                self._status_lbl.config(
+                    text="已保存并应用", fg=ACCENT)
             except Exception:
                 pass
             try:
@@ -702,8 +833,8 @@ class AIConfigDialog(_SafeToplevelMixin):
         except Exception as e:
             log_err(f"保存 AI 配置失败: {e}")
             try:
-                self._status_lbl.config(text=f"保存失败: {e}",
-                                         fg=BTN_DANGER)
+                self._status_lbl.config(
+                    text=f"保存失败: {e}", fg=BTN_DANGER)
             except Exception:
                 pass
 

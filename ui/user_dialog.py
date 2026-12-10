@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""用户详情对话框"""
+"""用户详情对话框
+
+修复：
+- 新增 _safe_int，避免 API 字段异常时 int() 崩溃导致整个面板空白。
+- 所有渲染层的 int() 转换替换为 _safe_int，字段异常只跳过该字段，不中断渲染。
+- _on_data 里状态判断加固：ro 为空但 room_info/room_init 有数据时不会误显示"无直播间"。
+- _render_room 里 has_room 判断加固。
+- _load_avatar_async 增加去重，同一 url 加载成功后不重复加载。
+"""
 import threading
 import time
 import tkinter as tk
@@ -26,6 +34,8 @@ class UserDetailDialog:
         self.uid = int(uid or 0)
         self.room_id = int(room_id or 0)
         self.destroyed = False
+        self._loaded_avatar_url = ""
+
         self.win = tk.Toplevel(parent)
         self.win.title(
             f"用户详情 · {initial_name or uid or room_id}")
@@ -89,6 +99,14 @@ class UserDetailDialog:
 
         threading.Thread(target=self._fetch_worker, daemon=True,
                          name="user-detail-fetch").start()
+
+    @staticmethod
+    def _safe_int(v, default=0):
+        """把任意值安全转为 int，失败返回 default。"""
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return default
 
     def _make_text(self, parent):
         wrap = tk.Frame(parent, bg=BG_PANEL)
@@ -204,8 +222,8 @@ class UserDetailDialog:
                     if d.get("code") == 0:
                         init = d.get("data") or {}
                         raw["room_init"] = init
-                        rr = int(init.get("room_id", 0) or 0)
-                        iu = int(init.get("uid", 0) or 0)
+                        rr = self._safe_int(init.get("room_id"))
+                        iu = self._safe_int(init.get("uid"))
                         if rr > 0:
                             self.room_id = rr
                         if iu > 0:
@@ -221,8 +239,9 @@ class UserDetailDialog:
                     if d.get("code") == 0:
                         ro = d.get("data") or {}
                         raw["room_old"] = ro
-                        if int(ro.get("roomStatus", 0) or 0) == 1:
-                            rid = int(ro.get("roomid", 0) or 0)
+                        if self._safe_int(
+                                ro.get("roomStatus")) == 1:
+                            rid = self._safe_int(ro.get("roomid"))
                             if rid > 0:
                                 self.room_id = rid
                 except Exception:
@@ -240,7 +259,8 @@ class UserDetailDialog:
                                   .get("anchor_info") or {})
                         base = anchor.get("base_info") or {}
                         if self.uid <= 0 and base.get("uid"):
-                            self.uid = int(base.get("uid", 0) or 0)
+                            self.uid = self._safe_int(
+                                base.get("uid"))
                 except Exception:
                     pass
 
@@ -351,8 +371,19 @@ class UserDetailDialog:
         self._render_overview(raw)
         self._render_room(raw)
 
-        rs = "有直播间" if ro.get("roomStatus") == 1 else "无直播间"
-        ls = "直播中" if ro.get("liveStatus") == 1 else "未开播"
+        # 状态：ro 为空但 room_info/room_init 有数据也视为有直播间
+        room_info_raw = (raw.get("getInfoByRoom") or {}).get(
+            "room_info") or {}
+        has_room = (
+            self._safe_int(ro.get("roomStatus")) == 1
+            or bool(raw.get("room_init"))
+            or bool(room_info_raw)
+        )
+        ls_val = ro.get("liveStatus")
+        if ls_val is None:
+            ls_val = room_info_raw.get("live_status")
+        rs = "有直播间" if has_room else "无直播间"
+        ls = "直播中" if self._safe_int(ls_val) == 1 else "未开播"
         self._set_status(f"加载完成 · {rs} · {ls}", ACCENT)
 
     def _render_overview(self, raw):
@@ -381,8 +412,9 @@ class UserDetailDialog:
             if level is None and cc.get("level_info"):
                 level = (cc.get("level_info") or {}).get(
                     "current_level", 0)
-            if level is not None and int(level or 0) > 0:
-                self._put(t, "等级", f"Lv{level}")
+            level_n = self._safe_int(level)
+            if level_n > 0:
+                self._put(t, "等级", f"Lv{level_n}")
             sign = acc.get("sign") or cc.get("sign", "")
             if sign:
                 self._put(t, "签名", sign)
@@ -394,7 +426,7 @@ class UserDetailDialog:
                 self._put(t, "就读学校", school.get("name"))
 
             official = acc.get("official") or cc.get("Official") or {}
-            ov = int(official.get("type", -1) or -1)
+            ov = self._safe_int(official.get("type", -1), -1)
             if ov in (0, 1):
                 title = official.get("title") or official.get(
                     "desc") or ""
@@ -402,17 +434,17 @@ class UserDetailDialog:
                 self._put(t, "认证", f"[{role}] {title}", "v_hi")
 
             vip = acc.get("vip") or cc.get("vip") or {}
-            vs = int(vip.get("status",
-                             vip.get("vipStatus", 0)) or 0)
+            vs = self._safe_int(
+                vip.get("status", vip.get("vipStatus", 0)))
             if vs:
                 label = vip.get("label") or {}
                 vt = label.get("text")
                 if not vt:
-                    v = int(vip.get("type",
-                                    vip.get("vipType", 0)) or 0)
+                    v = self._safe_int(
+                        vip.get("type", vip.get("vipType", 0)))
                     vt = {1: "月度大会员",
                           2: "年度大会员"}.get(v, "大会员")
-                due = int(vip.get("due_date", 0) or 0)
+                due = self._safe_int(vip.get("due_date", 0))
                 if due > 0:
                     try:
                         ds = time.strftime(
@@ -425,9 +457,9 @@ class UserDetailDialog:
                 else:
                     self._put(t, "会员", vt, "v_warn")
 
-            if int(acc.get("is_senior_member", 0) or 0):
+            if self._safe_int(acc.get("is_senior_member", 0)):
                 self._put(t, "硬核会员", "是", "v_hi")
-            if int(acc.get("silence", 0) or 0):
+            if self._safe_int(acc.get("silence", 0)):
                 self._put(t, "账号状态", "已被封禁", "v_danger")
 
             sysn = acc.get("sys_notice") or {}
@@ -464,8 +496,9 @@ class UserDetailDialog:
             coins = acc.get("coins")
             if coins is None:
                 coins = cc.get("coins")
-            if coins is not None and int(coins or 0) > 0:
-                self._put(t, "硬币", str(coins))
+            coins_n = self._safe_int(coins)
+            if coins_n > 0:
+                self._put(t, "硬币", str(coins_n))
 
             fm = acc.get("fans_medal") or {}
             medal = fm.get("medal") or {}
@@ -474,24 +507,27 @@ class UserDetailDialog:
                 self._put(
                     t, "勋章",
                     f"{medal.get('medal_name')} "
-                    f"Lv{medal.get('level', 0)}", "v_hi")
-                im = int(medal.get("intimacy", 0) or 0)
-                nxt = int(medal.get("next_intimacy", 0) or 0)
+                    f"Lv{self._safe_int(medal.get('level'))}",
+                    "v_hi")
+                im = self._safe_int(medal.get("intimacy", 0))
+                nxt = self._safe_int(
+                    medal.get("next_intimacy", 0))
                 if nxt:
                     self._put(t, "亲密度", f"{im} / {nxt}")
                 else:
                     self._put(t, "亲密度", str(im))
 
-            if ro and int(ro.get("roomStatus", 0) or 0) == 1:
+            if ro and self._safe_int(
+                    ro.get("roomStatus")) == 1:
                 self._section(t, "直播间摘要")
                 self._put(
                     t, "直播间",
                     f"有房间（{ro.get('roomid', '')}）", "v_hi")
+                ls = self._safe_int(ro.get("liveStatus"))
                 self._put(
                     t, "当前状态",
-                    "直播中" if ro.get("liveStatus") == 1
-                    else "未开播",
-                    "v_warn" if ro.get("liveStatus") == 1 else "v")
+                    "直播中" if ls == 1 else "未开播",
+                    "v_warn" if ls == 1 else "v")
                 if ro.get("title"):
                     self._put(t, "标题", ro.get("title"))
 
@@ -517,8 +553,13 @@ class UserDetailDialog:
             rel_info = anchor.get("relation_info") or {}
             medal_info = anchor.get("medal_info") or {}
 
-            has_room = int(ro.get("roomStatus", 0) or 0) == 1
-            if not has_room and not room_info and not ri:
+            # 三个来源任一有数据都视为有直播间
+            has_room = (
+                self._safe_int(ro.get("roomStatus")) == 1
+                or bool(room_info)
+                or bool(ri)
+            )
+            if not has_room:
                 self._put_line(t, "该用户没有直播间", "dim")
                 self._finish(t)
                 return
@@ -530,7 +571,7 @@ class UserDetailDialog:
                 tags.append("[房间已锁定]")
             if ri.get("is_hidden"):
                 tags.append("[房间已隐藏]")
-            sp = int(ri.get("special_type", 0) or 0)
+            sp = self._safe_int(ri.get("special_type", 0))
             if sp == 1:
                 tags.append("[付费直播]")
             elif sp == 2:
@@ -558,10 +599,11 @@ class UserDetailDialog:
             ls = (ro.get("liveStatus") if ro
                   else room_info.get("live_status"))
             if ls is not None:
+                ls_n = self._safe_int(ls)
                 self._put(
                     t, "直播状态",
-                    "直播中" if int(ls) == 1 else "未开播",
-                    "v_warn" if int(ls) == 1 else "v")
+                    "直播中" if ls_n == 1 else "未开播",
+                    "v_warn" if ls_n == 1 else "v")
             online = (room_info.get("online")
                       or ro.get("online") or 0)
             if online:
@@ -580,7 +622,7 @@ class UserDetailDialog:
                 if auid:
                     self._put(t, "主播 UID", str(auid))
                 gender = {0: "保密", 1: "男", 2: "女"}.get(
-                    int(base_info.get("gender", 0) or 0),
+                    self._safe_int(base_info.get("gender", 0)),
                     "未知")
                 self._put(t, "性别", gender)
                 if base_info.get("sign"):
@@ -600,14 +642,20 @@ class UserDetailDialog:
                         "v_hi")
 
             if live_info:
-                lv = int(live_info.get("live_status", 0))
+                lv = self._safe_int(
+                    live_info.get("live_status", 0))
                 if lv == 1:
-                    st = int(
-                        live_info.get("live_start_time", 0) or 0)
+                    st = self._safe_int(
+                        live_info.get("live_start_time", 0))
                     if st > 0:
-                        self._put(t, "开播时间", time.strftime(
-                            "%Y-%m-%d %H:%M:%S",
-                            time.localtime(st)))
+                        try:
+                            self._put(
+                                t, "开播时间",
+                                time.strftime(
+                                    "%Y-%m-%d %H:%M:%S",
+                                    time.localtime(st)))
+                        except Exception:
+                            pass
 
             if medal_info:
                 if medal_info.get("medal_name"):
@@ -634,6 +682,8 @@ class UserDetailDialog:
             return
         if url.startswith("http://"):
             url = "https://" + url[7:]
+        if self._loaded_avatar_url == url:
+            return
 
         def _do():
             try:
@@ -653,6 +703,7 @@ class UserDetailDialog:
                         self.avatar_lbl.config(
                             image=photo, text="")
                         self.avatar_lbl.image = photo
+                        self._loaded_avatar_url = url
                     except Exception:
                         pass
                 safe_after(self.win, 0, _apply)

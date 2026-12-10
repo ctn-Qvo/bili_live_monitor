@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
-"""TkUI 主窗口 - 组合所有 Mixin + 防卡队列 + 按钮永不截断"""
+"""TkUI 主窗口 - 组合所有 Mixin + 防卡队列 + 按钮永不截断
+
+分区显示修复（本版）：
+- 分区映射表加载失败改为无限重试（8s/16s/32s/60s 封顶），不再 3 次放弃。
+- 房间分区请求改为周期巡检（每 10 秒扫一遍），任何缺数据房间都会被补拉。
+- 单房间分区请求增加双接口兜底：Room/get_info 失败自动换 getInfoByRoom。
+- 分区信息允许"补缺"：只有 id 或只有 name 时，新到值会填入空位。
+- 胶囊在完全无数据时显示"加载中…"，而不是" —"，避免启动瞬时误解。
+- 卡片区域显示三级回退：完整路径 → 短名 → "分区 id"，绝不留空。
+"""
 import json
 import queue
 import threading
@@ -43,6 +52,12 @@ from .live_dialog import LiveDialogMixin
 
 
 class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
+    # 分区巡检周期（毫秒）
+    AREA_SCAN_INTERVAL_MS = 10000
+    # 分区映射加载失败后的重试间隔（毫秒，指数退避，封顶 60s）
+    AREA_MAP_RETRY_BASE_MS = 8000
+    AREA_MAP_RETRY_MAX_MS = 60000
+
     def __init__(self, root, room_ids, send_cb, account_cb,
                  add_room_cb=None, remove_room_cb=None,
                  refresh_pk_cb=None, login_bridge_=None,
@@ -135,6 +150,8 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
         self.area_capsule = None
         self.area_val_label = None
         self._area_fetch_requested = set()
+        self._area_map_retry = 0
+        self._area_scan_started = False
 
         self._interact_window = None
         self._interact_text = None
@@ -168,6 +185,7 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
         self.root.after(POLL_INTERVAL_MS, self._poll)
         self.root.after(5000, self._pk_timeout_check)
         self._ensure_area_loaded(force=True)
+        # 首次触发 + 之后每 10 秒周期巡检，确保分区数据最终能到齐
         self.root.after(300, self._fetch_all_rooms_area)
 
     @staticmethod
@@ -443,7 +461,7 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
         tk.Label(self.area_capsule, text="分区", fg=FG_DIM, bg=BG_CARD,
                  font=FONT_TINY, padx=8, pady=3).pack(side=tk.LEFT)
         self.area_val_label = tk.Label(
-            self.area_capsule, text="—", fg=ACCENT, bg=BG_CARD,
+            self.area_capsule, text="加载中…", fg=ACCENT, bg=BG_CARD,
             font=FONT_SMALL, padx=8, pady=3, width=18, anchor=tk.W)
         self.area_val_label.pack(side=tk.LEFT)
 
@@ -1558,22 +1576,56 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
         except Exception as e:
             log_err(f"发送异常: {e}")
 
-    def _ensure_area_loaded(self, force=False):
+    # ============================================================
+    #  ★ 分区映射表加载（无限重试，指数退避至 60s 封顶）
+    # ============================================================
+    def _ensure_area_loaded(self, force=False, _retry=0):
+        """拉取分区映射表。失败无限重试，退避 8s→16s→32s→60s 封顶。"""
         if self._area_loaded and self._area_mgr.loaded and not force:
             return
 
+        # 防止重复触发同一轮请求（force=True 时如果已有请求在跑，仍会继续）
+        if _retry == 0:
+            self._area_map_retry = 0
+
         def _worker():
+            ok = False
             try:
-                ok = self._area_mgr.fetch(force=force)
-            except Exception:
+                ok = bool(self._area_mgr.fetch(force=force))
+            except Exception as e:
+                log_err(f"加载分区映射失败: {e}")
                 ok = False
 
             def _done():
                 if not self._root_alive():
                     return
-                self._area_loaded = True
-                self._refresh_all_area_labels()
-                self._refresh_area_capsule()
+                if ok and getattr(self._area_mgr, "loaded", False):
+                    self._area_loaded = True
+                    self._area_map_retry = 0
+                    self._refresh_all_area_labels()
+                    self._refresh_area_capsule()
+                    log("分区映射加载成功", "UI", show=False)
+                else:
+                    # 无上限重试；间隔指数退避，封顶 60 秒
+                    next_retry = _retry + 1
+                    delay = min(
+                        self.AREA_MAP_RETRY_MAX_MS,
+                        self.AREA_MAP_RETRY_BASE_MS * (2 ** min(next_retry - 1, 3)),
+                    )
+                    log(
+                        f"分区映射加载失败，{delay / 1000:.0f}s 后重试"
+                        f"（第 {next_retry} 次）",
+                        "UI", show=False,
+                    )
+                    try:
+                        self.root.after(
+                            delay,
+                            lambda r=next_retry: self._ensure_area_loaded(
+                                force=True, _retry=r),
+                        )
+                    except Exception:
+                        pass
+
             try:
                 self.root.after(0, _done)
             except Exception:
@@ -1581,47 +1633,130 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # ============================================================
+    #  ★ 周期巡检：每 10 秒扫一遍所有房间，缺什么补什么
+    # ============================================================
     def _fetch_all_rooms_area(self):
-        for rid in self.room_ids:
+        if not self._root_alive():
+            return
+        for rid in list(self.room_ids):
             state = self.rooms_state.get(rid)
-            if state and (state.get("area_id")
-                          or state.get("area_name")):
+            if not state:
+                continue
+            # 只要 area_id 与 area_name 都已就位就不再请求；
+            # 否则（无论缺哪一个）都补拉一次
+            if state.get("area_id") and state.get("area_name"):
                 self._update_room_card_area(rid)
                 continue
             self._fetch_area_info(rid)
 
-    def _fetch_area_info(self, rid):
+        # 排下一轮巡检
+        try:
+            self.root.after(self.AREA_SCAN_INTERVAL_MS,
+                            self._fetch_all_rooms_area)
+        except Exception:
+            pass
+
+    # ============================================================
+    #  ★ 单房间分区请求（失败不主动重试，交给周期巡检接管）
+    # ============================================================
+    def _fetch_area_info(self, rid, _retry=0):
+        """请求单个房间的分区信息。不自己重试，由周期巡检驱动。"""
         if rid in self._area_fetch_requested:
             return
         state = self.rooms_state.get(rid)
-        if state and (state.get("area_id")
-                      or state.get("area_name")):
+        if not state:
+            return
+        # 数据齐全则无需再查
+        if state.get("area_id") and state.get("area_name"):
             return
         self._area_fetch_requested.add(rid)
 
         def _worker():
+            area_id, area_name = 0, ""
             try:
-                import urllib.request
-                url = (f"https://api.live.bilibili.com/room/v1/"
-                       f"Room/get_info?room_id={rid}")
-                req = urllib.request.Request(url, headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                    "Referer": "https://live.bilibili.com/"})
-                with urllib.request.urlopen(req, timeout=8) as r:
-                    data = json.loads(r.read().decode("utf-8"))
-                if data.get("code") == 0:
-                    d = data.get("data", {}) or {}
-                    area_id = d.get("area_id", 0) or 0
-                    area_name = d.get("area_name", "") or ""
-                    if area_id or area_name:
-                        self.root.after(
-                            0, lambda: self._on_area_fetched(
-                                rid, area_id, area_name))
-            except Exception:
-                pass
+                area_id, area_name = self._try_fetch_area_sync(rid)
+            except Exception as e:
+                log_err(f"获取房间 {rid} 分区异常: {e}")
+            finally:
+                # 无论成败都释放占位，让下一轮巡检接管
+                self._area_fetch_requested.discard(rid)
+
+            if area_id or area_name:
+                try:
+                    self.root.after(
+                        0,
+                        lambda: self._on_area_fetched(rid, area_id, area_name),
+                    )
+                except Exception:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # ============================================================
+    #  ★ 双接口同步拉取（主接口失败自动换备用）
+    # ============================================================
+    @staticmethod
+    def _try_fetch_area_sync(rid):
+        """同步获取房间 area_id / area_name。
+
+        主接口：Room/get_info
+        备用接口：getInfoByRoom（其 room_info 里同样有 area_id / area_name）
+        返回 (area_id, area_name)，任一或两者非空即视为成功。
+        """
+        import urllib.request
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0 Safari/537.36"
+            ),
+            "Referer": "https://live.bilibili.com/",
+        }
+
+        def _http_json(url):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except Exception:
+                return None
+
+        # 1) 主接口
+        try:
+            data = _http_json(
+                f"https://api.live.bilibili.com/room/v1/Room/get_info"
+                f"?room_id={rid}"
+            )
+            if isinstance(data, dict) and data.get("code") == 0:
+                d = data.get("data") or {}
+                aid = int(d.get("area_id", 0) or 0)
+                aname = str(d.get("area_name", "") or "")
+                if aid or aname:
+                    return aid, aname
+        except Exception:
+            pass
+
+        # 2) 备用接口
+        try:
+            data = _http_json(
+                f"https://api.live.bilibili.com/xlive/web-room/v1/index/"
+                f"getInfoByRoom?room_id={rid}"
+            )
+            if isinstance(data, dict) and data.get("code") == 0:
+                ri = (data.get("data") or {}).get("room_info") or {}
+                aid = int(ri.get("area_id", 0) or 0)
+                aname = str(ri.get("area_name", "") or "")
+                return aid, aname
+        except Exception:
+            pass
+
+        return 0, ""
+
+    # ============================================================
+    #  ★ 分区信息回写（允许“补缺”）
+    # ============================================================
     def _on_area_fetched(self, rid, area_id, area_name):
         if not self._root_alive():
             return
@@ -1629,21 +1764,25 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
         if not state:
             return
         changed = False
-        if not state.get("area_id") and area_id:
+        if area_id and not state.get("area_id"):
             state["area_id"] = area_id
             changed = True
-        if not state.get("area_name") and area_name:
+        if area_name and not state.get("area_name"):
             state["area_name"] = area_name
             changed = True
         if changed:
             self._update_room_card_area(rid)
             if rid == self.current_room:
                 self._refresh_area_capsule()
+        # 无变更时不输出日志，避免巡检刷屏
 
     def _refresh_all_area_labels(self):
         for rid in self.room_ids:
             self._update_room_card_area(rid)
 
+    # ============================================================
+    #  ★ 卡片分区显示（三级回退，绝不留白）
+    # ============================================================
     def _update_room_card_area(self, rid):
         state = self.rooms_state.get(rid)
         refs = self.room_cards.get(rid)
@@ -1652,36 +1791,51 @@ class TkUI(EmotePanelMixin, PKPanelMixin, RoomManagerMixin, LiveDialogMixin):
         area_lbl = refs.get("area")
         if not widget_alive(area_lbl):
             return
+
         area_id = state.get("area_id", 0)
         area_name = state.get("area_name", "")
-        if not area_id and not area_name:
-            text = ""
-        elif self._area_mgr.loaded and area_id:
-            full = self._area_mgr.get_full_path(area_id)
-            text = (full if (full and full != str(area_id))
-                    else area_name)
-        else:
-            text = area_name
+
+        text = ""
+        if area_id or area_name:
+            if self._area_mgr.loaded and area_id:
+                full = self._area_mgr.get_full_path(area_id)
+                if full and full != str(area_id):
+                    text = full
+                else:
+                    # 映射里查不到，退回 API 给的短名
+                    text = area_name or f"分区 {area_id}"
+            else:
+                # 映射还没加载完，先用 API 短名顶着
+                text = area_name or f"分区 {area_id}"
+
         try:
             if area_lbl.cget("text") != text:
                 area_lbl.config(text=text)
         except Exception:
             pass
 
+    # ============================================================
+    #  ★ 胶囊分区显示（三级回退；无数据时显示"加载中…"）
+    # ============================================================
     def _refresh_area_capsule(self):
         state = self.rooms_state.get(self.current_room)
         if not state or not widget_alive(self.area_val_label):
             return
+
         area_id = state.get("area_id", 0)
         area_name = state.get("area_name", "")
+
         if not area_id and not area_name:
-            text = "—"
+            text = "加载中…"
         elif self._area_mgr.loaded and area_id:
             full = self._area_mgr.get_full_path(area_id)
-            text = (full if (full and full != str(area_id))
-                    else area_name)
+            if full and full != str(area_id):
+                text = full
+            else:
+                text = area_name or f"分区 {area_id}"
         else:
-            text = area_name or "—"
+            text = area_name or f"分区 {area_id}"
+
         try:
             if self.area_val_label.cget("text") != text:
                 self.area_val_label.config(text=text)

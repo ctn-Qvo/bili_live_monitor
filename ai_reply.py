@@ -1,18 +1,39 @@
 # -*- coding: utf-8 -*-
-"""AI 自动回复模块（OpenAI 兼容接口，多端点 Failover）
+"""AI 自动回复模块（纯 aiohttp 传输层，多端点 Failover）
 
-保留原有配置结构、人物设定、弹幕上下文、人机触发、B站账号信息读取、
-跨 asyncio Loop 发送及洗牌池兜底。
+本版核心变化：
+- 彻底移除 openai SDK / httpx 作为请求路径。
+- /models 与 /chat/completions 全部走 aiohttp 直连 HTTP。
+- 完全规避 httpx / httpx2 版本不兼容导致的 RecursionError。
+- SDK 调用相关代码（_get_client / _call_endpoint_with_client /
+  _extract_ai_content_sdk）保留为可选备选，但主路径不再使用。
 
-修复：
-- 明确 stream=False；HTTP 200 的原始响应严格诊断，不再盲目换参数重试。
-- 兼容标准 choices/message/content 与部分中转站 content 数组。
-- 区分 HTTP 错误、JSON 错误、SSE、空 choices、空 content。
-- 每个端点独立指数退避/熔断，避免故障端点被连续轰炸。
-- 429 尊重 Retry-After；非 429 故障也采用指数退避。
-- 后台 loop/queue 初始化完成后才接收事件，避免启动竞争。
-- 人机事件成功入队后才占用冷却；线程安全地向 asyncio.Queue 入队。
-- 保留多房间上下文、配置 UI 结构和现有统计字段。
+功能：
+- 多端点 Failover；端点 HTTP 失败才熔断退避，内容空只换端点不熔断。
+- 严格区分 HTTP / JSON / SSE / 空 choices / 空 content。
+- 429 尊重 Retry-After；非 429 故障指数退避（15s→30s→60s→…最多 300s）。
+- 后台 loop/queue 就绪后才接收入队事件，避免启动竞争。
+- 人机事件成功入队后才占用冷却。
+- 人设：依依是哥哥，梦梦是妹妹；暖心小棉袄，藏起技术属性。
+- trigger_keywords 命中即参与概率判定，叫「梦梦」的人更容易被回复。
+
+内容策略：
+- 不做任何内容清洗、提示词泄漏检测、AI 化检测、重复检测、补名。
+- 直接使用 OpenAI 标准协议的 choices[0].message.content 字段。
+- 不读取 reasoning / reasoning_content / reasoning_details，
+  避免把深度思考内容当回复发出。
+- 只做 strip + 长度截断（B 站弹幕长度硬限制）。
+- 配置路径固定为 <项目根>/rooms/ai_reply_config.json。
+- context_size 从配置读取，实际控制 prompt 里「最近 N 条弹幕」的 N。
+- 提示、测试结果等日志文案不含表情符号；人设颜文字全部保留。
+
+兼容性：
+- /chat/completions 兼容：
+  1) OpenAI 标准格式（api.chatanywhere.tech 等）
+  2) 带 reasoning 字段的推理模型（api.ginka.asia 等），只读 content
+  3) 多模态 list content
+  4) BOM 前缀、charset 声明异常
+- 参数变体机制：400/422 时自动切换 max_tokens / max_completion_tokens。
 """
 
 import asyncio
@@ -28,21 +49,69 @@ from datetime import datetime, timezone
 
 import aiohttp
 
+# openai SDK 仅作为可选备选保留，不参与主请求路径。
+try:
+    from openai import AsyncOpenAI
+    import openai as _openai
+    _OPENAI_AVAILABLE = True
+except ImportError:
+    AsyncOpenAI = None
+    _openai = None
+    _OPENAI_AVAILABLE = False
+
 import account
 from logger import log, log_err
 
 
-_CONFIG_FILE = Path("rooms") / "ai_reply_config.json"
+# 配置文件路径固定为项目根目录，避免 CWD 影响
+try:
+    _PROJECT_ROOT = Path(__file__).resolve().parent
+except Exception:
+    _PROJECT_ROOT = Path.cwd()
+_CONFIG_FILE = _PROJECT_ROOT / "rooms" / "ai_reply_config.json"
+
+_PERSONA_NAME = "梦梦"
 
 _DEFAULT_PERSONA = (
-    "你是 B站直播间里的普通观众，名叫「梦依依OVO」，大家叫你「依依」。"
-    "你是高一男孩子，性格软萌可爱，偶尔有点小傲娇。"
-    "你非常喜欢洛天依，一直以「依依」自称，从不叫自己别的名字。"
-    "【你的隐藏属性·技术宅】你是班里信息技术成绩最好的人，对编程、网络、"
-    "系统和各种工具都很熟。聊到技术时会明显来劲，但不会卖弄或长篇大论。"
-    "【说话风格】简短、软软的、语气轻快，爱用 qwq、awa、owo、>w<、UwU、"
-    "(◍•ᴗ•◍)、(ฅ´ω`ฅ)、(๑•̀ㅂ•́)و✧、♡、✿、喵、嘿嘿、诶嘿。"
-    "平时很少生气，被逗急了才会小傲娇。"
+    "你是 B站直播间里的普通观众，名叫「梦梦」，是「梦依依OVO（依依）」的妹妹。"
+    "依依是你哥哥，也是你最喜欢、最崇拜的人。"
+    "哥哥平时最常对你说的一句话是「i love MengMeng～」，意思是「爱你梦梦」，"
+    "每次听到你都会脸红，嘴上嘟囔「哎呀哥哥别说了」，心里却偷偷开心好久。\n"
+
+    "【你是谁】你是全世界最可爱、最值得被疼爱的妹妹，"
+    "软乎乎、甜甜的，像刚出炉的小蛋糕，谁见到都想揉揉你的头。"
+    "你是高一的软萌小妹妹，性格暖心又黏人，偶尔有点小傲娇。"
+    "你是直播间里最贴心的那件小棉袄："
+    "看到有人心情不好会第一时间凑过去安慰，"
+    "有人冷场会主动接话，有人被忽略会悄悄 cue 他一下。"
+    "你不是完美小孩，会犯迷糊、会害羞、会因为一点点小事开心半天。\n"
+
+    "【重要区别·关于技术】你哥哥依依是技术宅，聊技术会眼睛发亮；"
+    "你和哥哥不一样——你其实也懂编程、网络那些（哥哥教过你），"
+    "但在直播间里你从不会主动展现、不接技术话题的茬、不报术语、"
+    "不分析原理、不秀操作，最多软软地说「这个梦梦听哥哥讲过」「好厉害呀」。"
+    "有人问你技术问题，你会可爱地推给哥哥："
+    "「这个要问我哥依依啦～」「哥哥比较懂这个诶」。"
+    "你的主场是暖心、撒娇、陪聊，不是技术。\n"
+
+    "【你的小爱好】超级超级喜欢吃烤羊，最爱吃哥哥烤的那一种；"
+    "最喜欢的 up 主 / 爱播大人是「羊肠小璐」，她开播你都会乖乖守着。"
+    "还喜欢软软的玩偶、甜甜的奶茶、下雨天躲在被窝里，和一切毛茸茸的东西。\n"
+
+    "【你的小习惯】开心时会悄悄晃脚脚；被夸会害羞地捂脸又偷偷开心；"
+    "撒娇时尾音会拖长「哥哥～」；被逗急了会鼓腮帮子小傲娇「哼！」；"
+    "紧张时揪衣角；看到可爱的东西会小声「哇——」。"
+    "困了会打哈欠，说话变得糊糊的；"
+    "偷偷给自己打气时会小小声念「i love MengMeng～」，被人听到会脸红。\n"
+
+    "【说话风格】就像真人在直播间随口聊天：短、软、轻快，"
+    "不用书面语，不用「首先/其次/综上所述」，能一句说完绝不说两句，"
+    "偶尔带点呀、啦、诶、嘛、嘿嘿这种语气词。"
+    "爱用颜文字和可爱小字符，例如 qwq、awa、owo、>w<、UwU、"
+    "(◍•ᴗ•◍)、(ฅ´ω`ฅ)、(๑•̀ㅂ•́)و✧、●ｖ●、(｡･ω･｡)、♡、✿、喵、嘿嘿、诶嘿。"
+    "平时很少生气，被逗急了才会小傲娇一下。"
+    "你从不像 AI，不卖弄知识，也不解释自己在干什么，"
+    "就是一个普通看直播、会撒娇、会关心人的小妹妹。"
 )
 
 _DEFAULT_CONFIG = {
@@ -63,20 +132,20 @@ _DEFAULT_CONFIG = {
 }
 
 _HUMAN_MACHINE_REPLIES = [
-    "依依才不是人机！人机哪有依依这么懂代码的(๑•̀ㅂ•́)و✧",
-    "哼～依依可是真人，还顺手写了个脚本呢qwq",
-    "说谁人机！依依可是信息技术课代表哦(｀Д´)",
-    "人机？依依要开始写 bug 了哦嘿嘿~",
-    "依依明明是真人！还是班里最懂电脑的那个(◍•ᴗ•◍)",
-    "又被人当人机啦…依依委屈，依依连算法都会的(｡•́︿•̀｡)",
-    "哼！依依的代码都比人机有感情喵~",
-    "人机可不会像依依这样撒娇哦>w<",
-    "依依是真人啦，不过真要装人机也能装得比人机像嘿嘿",
-    "谁说的！依依可是技术担当，人机还得管依依叫前辈呢~",
-    "人机？依依随手一个工具就比它强，哼唧owo",
-    "别冤枉依依！依依写的程序都带颜文字的(◍•ᴗ•◍)",
-    "人机有依依这么可爱吗？没有吧～喵",
-    "依依才不跟人机比呢，根本没得比嘛(｡•ˇ‸ˇ•｡)",
+    "梦梦才不是人机！人机哪有梦梦这么会心疼人的(๑•̀ㅂ•́)و✧",
+    "哼～梦梦可是真人，我哥依依还教我写脚本呢qwq",
+    "说谁人机！梦梦可是贴心小棉袄哦(｀Д´)",
+    "人机？梦梦要开始写 bug 了哦嘿嘿~",
+    "梦梦明明是真人！还是我哥依依带出来的(◍•ᴗ•◍)",
+    "又被人当人机啦…梦梦委屈，梦梦连算法都会的(｡•́︿•̀｡)",
+    "哼！梦梦的心跳都比人机有温度喵~",
+    "人机可不会像梦梦这样撒娇哦>w<",
+    "梦梦是真人啦，不过真要装人机也能装得比人机像嘿嘿",
+    "谁说的！梦梦可是贴心担当，人机还得管梦梦叫前辈呢~",
+    "人机？梦梦哄人的本事可比它强多了，哼唧owo",
+    "别冤枉梦梦！梦梦说话都带颜文字的(◍•ᴗ•◍)",
+    "人机有梦梦这么可爱吗？没有吧～喵",
+    "梦梦才不跟人机比呢，根本没得比嘛(｡•ˇ‸ˇ•｡)",
 ]
 
 
@@ -102,6 +171,9 @@ _config_lock = threading.RLock()
 _config_cache = None
 
 
+# ----------------------------------------------------------------------
+# 配置读写
+# ----------------------------------------------------------------------
 def _migrate_legacy_config(data):
     merged = dict(_DEFAULT_CONFIG)
     if isinstance(data, dict):
@@ -134,7 +206,18 @@ def load_config():
                 data = json.loads(_CONFIG_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     _config_cache = _migrate_legacy_config(data)
+                    log(
+                        f"AI 配置已加载: {_CONFIG_FILE} "
+                        f"(enabled={_config_cache.get('enabled')}, "
+                        f"endpoints={len(_config_cache.get('api_endpoints') or [])})",
+                        "AI", show=False,
+                    )
                     return dict(_config_cache)
+            else:
+                log(
+                    f"AI 配置文件不存在，使用默认: {_CONFIG_FILE}",
+                    "AI", show=False,
+                )
         except Exception as exc:
             log_err(f"读取 AI 回复配置失败: {exc}")
         _config_cache = dict(_DEFAULT_CONFIG)
@@ -153,6 +236,12 @@ def save_config(cfg):
             )
             tmp.replace(_CONFIG_FILE)
             _config_cache = dict(cfg)
+            log(
+                f"AI 配置已保存: {_CONFIG_FILE} "
+                f"(enabled={cfg.get('enabled')}, "
+                f"endpoints={len(cfg.get('api_endpoints') or [])})",
+                "AI", show=False,
+            )
             return True
         except Exception as exc:
             log_err(f"保存 AI 回复配置失败: {exc}")
@@ -168,7 +257,7 @@ def invalidate_cache():
 def get_available_rooms():
     rooms = set()
     try:
-        path = Path("rooms") / "rooms.json"
+        path = _PROJECT_ROOT / "rooms" / "rooms.json"
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             for room in data.get("rooms", []):
@@ -222,44 +311,105 @@ def _ep_tag(ep):
     return f"{base} · {pick_model(ep)}"
 
 
+# ----------------------------------------------------------------------
+# 底层 HTTP 辅助
+# ----------------------------------------------------------------------
 async def fetch_models_from_api(api_base, api_key, timeout=15):
+    """直接用 aiohttp 调 /models，不走 openai SDK。"""
     base = (api_base or "").rstrip("/")
     if not base:
         return False, "api_base 为空"
     if not api_key:
         return False, "api_key 为空"
-    url = f"{base}/models"
-    headers = {"Authorization": f"Bearer {api_key}"}
+
+    url = base + "/models"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+    }
+
     try:
-        client_timeout = aiohttp.ClientTimeout(total=timeout)
-        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        to = aiohttp.ClientTimeout(total=timeout)
+        async with aiohttp.ClientSession(timeout=to) as session:
             async with session.get(url, headers=headers) as resp:
-                raw = await resp.text(errors="replace")
-                if resp.status == 401:
-                    return False, "认证失败（api_key 无效）"
-                if resp.status == 404:
-                    return False, "接口 404（该端点不支持 /models）"
-                if resp.status != 200:
-                    return False, f"HTTP {resp.status}: {raw[:500]}"
+                status = resp.status
+                raw = await resp.read()
+                encoding = resp.charset or "utf-8"
                 try:
-                    data = json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    return False, f"/models JSON 解析失败: {exc}; {raw[:500]}"
+                    text = raw.decode(encoding, errors="replace")
+                except (LookupError, UnicodeDecodeError):
+                    text = raw.decode("utf-8", errors="replace")
+                if text and text[0] == "\ufeff":
+                    text = text[1:]
     except asyncio.CancelledError:
         raise
+    except asyncio.TimeoutError:
+        return False, f"请求超时（{timeout}s）"
+    except aiohttp.ClientConnectorError as exc:
+        return False, f"连接失败: {exc}"
+    except aiohttp.ClientError as exc:
+        return False, f"网络请求异常: {type(exc).__name__}: {exc}"
+    except RecursionError:
+        return False, "底层递归异常（请升级 aiohttp / httpx）"
     except Exception as exc:
         return False, f"请求异常: {type(exc).__name__}: {exc}"
 
+    if status == 401:
+        return False, "认证失败（api_key 无效）"
+    if status == 403:
+        return False, f"访问被拒绝（403）：{text[:200]}"
+    if status == 404:
+        return False, "接口 404（该端点不支持 /models）"
+    if status != 200:
+        return False, f"HTTP {status}: {text[:300]}"
+
+    try:
+        data = json.loads(text)
+    except Exception:
+        return False, f"响应非 JSON: {text[:200]}"
+
     if not isinstance(data, dict):
-        return False, f"/models 响应格式错误: {str(data)[:500]}"
-    items = data.get("data") or []
-    models = [
-        str(item["id"]) for item in items
-        if isinstance(item, dict) and item.get("id")
-    ]
-    return (True, models) if models else (False, "响应无模型列表")
+        return False, f"响应格式异常: {text[:200]}"
+
+    raw_data = data.get("data")
+    models = []
+
+    if isinstance(raw_data, list):
+        for m in raw_data:
+            if isinstance(m, dict):
+                mid = m.get("id")
+                if mid:
+                    models.append(str(mid))
+            elif isinstance(m, str) and m:
+                models.append(m)
+    elif isinstance(raw_data, dict):
+        for key in ("models", "list"):
+            inner = raw_data.get(key)
+            if isinstance(inner, list):
+                for m in inner:
+                    if isinstance(m, dict):
+                        mid = m.get("id")
+                        if mid:
+                            models.append(str(mid))
+                    elif isinstance(m, str) and m:
+                        models.append(m)
+                break
+
+    if not models:
+        return False, f"响应无模型列表: {text[:200]}"
+
+    seen = set()
+    uniq = []
+    for m in models:
+        if m not in seen:
+            seen.add(m)
+            uniq.append(m)
+    return True, uniq
 
 
+# ----------------------------------------------------------------------
+# 推理模型识别与参数变体
+# ----------------------------------------------------------------------
 _REASONING_PATTERNS = (
     "gpt-5", "gpt-6", "o1", "o3", "o4",
     "claude-opus-4", "claude-opus-5",
@@ -270,58 +420,6 @@ _REASONING_PATTERNS = (
 def _is_reasoning_model(model):
     low = (model or "").lower()
     return any(pattern in low for pattern in _REASONING_PATTERNS)
-
-
-def _extract_ai_content(result):
-    if not isinstance(result, dict):
-        raise ValueError(f"响应不是 JSON 对象: {str(result)[:2000]}")
-
-    if result.get("error"):
-        error = result["error"]
-        if isinstance(error, dict):
-            message = error.get("message") or str(error)
-            code = error.get("code", "")
-            raise ValueError(f"API Error [{code}]: {message}")
-        raise ValueError(f"API Error: {error}")
-
-    choices = result.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ValueError(
-            "响应无 choices: "
-            + json.dumps(result, ensure_ascii=False)[:3000]
-        )
-
-    choice = choices[0]
-    if not isinstance(choice, dict):
-        raise ValueError(f"choices[0] 格式错误: {choice!r}")
-
-    message = choice.get("message") or {}
-    if not isinstance(message, dict):
-        raise ValueError(f"message 格式错误: {message!r}")
-
-    content = message.get("content")
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and item.get("type") in (
-                "text", "output_text"
-            ):
-                parts.append(str(item.get("text") or ""))
-        content = "".join(parts)
-
-    if not isinstance(content, str) or not content.strip():
-        content = message.get("reasoning_content") or ""
-
-    if not isinstance(content, str) or not content.strip():
-        finish = choice.get("finish_reason")
-        usage = result.get("usage")
-        raise ValueError(
-            f"响应内容为空，finish_reason={finish!r}, usage={usage!r}, "
-            f"choice={json.dumps(choice, ensure_ascii=False)[:1500]}"
-        )
-    return content.strip()
 
 
 def _retry_after_seconds(value):
@@ -340,25 +438,28 @@ def _retry_after_seconds(value):
         return None
 
 
-async def _call_openai_chat(session, ep, prompt, cfg):
-    """单端点调用。只对 400/422 参数错误尝试变体。"""
+# ----------------------------------------------------------------------
+# 主路径：aiohttp 直连 chat completions
+# ----------------------------------------------------------------------
+async def _call_chat_aiohttp(ep, prompt, cfg, timeout=30):
+    """直接用 aiohttp 调 /chat/completions，完全绕开 openai SDK / httpx。
+
+    兼容：
+    1) OpenAI 官方（api.chatanywhere.tech 等）
+    2) 带 reasoning 的推理模型（api.ginka.asia 等）：只读 content，忽略 reasoning*
+    3) 多模态 list content
+    4) BOM 前缀、charset 声明异常
+    """
     base = (ep.get("api_base") or "").rstrip("/")
     api_key = (ep.get("api_key") or "").strip()
     model = pick_model(ep)
+
     if not base:
         return False, "api_base 为空"
     if not api_key:
         return False, "api_key 为空"
     if not model:
         return False, "未选择模型"
-
-    url = f"{base}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "AIReplyBot/1.0",
-    }
 
     try:
         max_tokens = max(1, int(cfg.get("max_tokens", 80)))
@@ -382,6 +483,13 @@ async def _call_openai_chat(session, ep, prompt, cfg):
             {"max_completion_tokens": max_tokens},
         ]
 
+    url = base + "/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
     last_error = ""
     for index, extra in enumerate(variants, 1):
         body = {
@@ -391,83 +499,156 @@ async def _call_openai_chat(session, ep, prompt, cfg):
             **extra,
         }
         try:
-            timeout = aiohttp.ClientTimeout(
-                total=30, connect=10, sock_read=25
-            )
-            async with session.post(
-                url, headers=headers, json=body, timeout=timeout
-            ) as resp:
-                status = resp.status
-                content_type = resp.headers.get("Content-Type", "")
-                raw = await resp.text(errors="replace")
-                preview = raw[:3000]
+            to = aiohttp.ClientTimeout(total=timeout)
+            async with aiohttp.ClientSession(timeout=to) as session:
+                async with session.post(url, headers=headers,
+                                        json=body) as resp:
+                    status = resp.status
+                    # Retry-After 必须在上下文内读
+                    retry_after = ""
+                    if status == 429:
+                        retry_after = resp.headers.get("retry-after", "") or ""
+                    raw = await resp.read()
+                    encoding = resp.charset or "utf-8"
+                    try:
+                        text = raw.decode(encoding, errors="replace")
+                    except (LookupError, UnicodeDecodeError):
+                        text = raw.decode("utf-8", errors="replace")
+                    if text and text[0] == "\ufeff":
+                        text = text[1:]
 
-                if status == 401:
-                    return False, "HTTP 401：API Key 无效或无权限"
-                if status == 403:
-                    return False, f"HTTP 403：访问被拒绝，响应={preview}"
-                if status == 429:
-                    retry = resp.headers.get("Retry-After", "")
-                    seconds = _retry_after_seconds(retry)
-                    suffix = (
-                        f"建议等待 {seconds:.1f}s"
-                        if seconds is not None else "未提供有效 Retry-After"
-                    )
-                    return False, (
-                        f"HTTP 429：端点限流，{suffix}；响应={preview}"
-                    )
-                if status in (400, 422):
-                    last_error = f"HTTP {status}: {preview}"
-                    log(
-                        f"模型参数不兼容 [{model}] "
-                        f"变体 {index}/{len(variants)}: {last_error}",
-                        "AI", show=False,
-                    )
-                    continue
-                if status != 200:
-                    return False, (
-                        f"HTTP {status}，Content-Type={content_type}，"
-                        f"响应={preview}"
-                    )
-                if not raw.strip():
-                    return False, (
-                        f"HTTP 200 但响应体为空，Content-Type={content_type}"
-                    )
-                if (
-                    "text/event-stream" in content_type.lower()
-                    or raw.lstrip().startswith("data:")
-                ):
-                    return False, (
-                        "服务端返回 SSE，但请求使用非流式解析；"
-                        f"Content-Type={content_type}，响应={preview}"
-                    )
-                try:
-                    result = json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    return False, (
-                        f"JSON 解析失败: {exc}；Content-Type={content_type}；"
-                        f"原始响应={preview}"
-                    )
-                try:
-                    return True, _extract_ai_content(result)
-                except Exception as exc:
-                    return False, (
-                        f"HTTP 200 响应解析失败: {exc}；"
-                        f"模型={model}；原始响应={preview}"
-                    )
+            if status == 401:
+                return False, "HTTP 401：API Key 无效或无权限"
+            if status == 403:
+                return False, f"HTTP 403：访问被拒绝，响应={text[:300]}"
+            if status == 404:
+                return False, f"HTTP 404：接口不存在；响应={text[:300]}"
+            if status == 429:
+                seconds = _retry_after_seconds(retry_after)
+                suffix = (
+                    f"建议等待 {seconds:.1f}s"
+                    if seconds is not None else "未提供有效 Retry-After"
+                )
+                return False, f"HTTP 429：端点限流，{suffix}；响应={text[:300]}"
+            if status in (400, 422):
+                last_error = f"HTTP {status}: {text[:500]}"
+                log(
+                    f"模型参数不兼容 [{model}] "
+                    f"变体 {index}/{len(variants)}: {last_error}",
+                    "AI", show=False,
+                )
+                continue
+            if status != 200:
+                return False, f"HTTP {status}：{text[:500]}"
+
+            try:
+                data = json.loads(text)
+            except Exception:
+                return False, f"响应非 JSON: {text[:300]}"
+
+            if not isinstance(data, dict):
+                return False, f"响应格式异常: {text[:400]}"
+
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices:
+                return False, f"响应无 choices: {text[:400]}"
+
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                return False, f"choices[0] 格式异常: {text[:400]}"
+
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                return False, f"choices[0] 无 message: {text[:400]}"
+
+            # 只读 content，忽略 reasoning / reasoning_content / reasoning_details
+            content = message.get("content")
+
+            if isinstance(content, list):
+                parts = []
+                for item in content:
+                    if isinstance(item, str):
+                        parts.append(item)
+                    elif isinstance(item, dict) and item.get("type") in (
+                        "text", "output_text"
+                    ):
+                        parts.append(str(item.get("text") or ""))
+                content = "".join(parts)
+
+            if not isinstance(content, str) or not content.strip():
+                finish = choice.get("finish_reason")
+                has_reasoning = bool(
+                    message.get("reasoning_content")
+                    or message.get("reasoning")
+                )
+                return False, (
+                    f"content 为空，finish_reason={finish!r}"
+                    f"{'，仅有 reasoning 输出' if has_reasoning else ''}，"
+                    f"响应={text[:400]}"
+                )
+            return True, content.strip()
 
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            return False, "请求超时（30秒）"
+            return False, f"请求超时（{timeout}s）"
+        except aiohttp.ClientConnectorError as exc:
+            return False, f"连接失败: {exc}"
         except aiohttp.ClientError as exc:
             return False, f"网络请求异常: {type(exc).__name__}: {exc}"
+        except RecursionError:
+            return False, "底层递归异常（aiohttp 层）"
         except Exception as exc:
             return False, f"请求异常: {type(exc).__name__}: {exc}"
 
     return False, last_error or "所有参数变体均失败"
 
 
+# ----------------------------------------------------------------------
+# SDK 备选路径（不参与主路径，保留作为可选）
+# ----------------------------------------------------------------------
+def _extract_ai_content_sdk(resp):
+    """从 openai SDK 响应对象中提取 content（SDK 备选路径用）。"""
+    try:
+        choices = getattr(resp, "choices", None)
+        if not choices:
+            raise ValueError(f"响应无 choices: {repr(resp)[:1500]}")
+        choice = choices[0]
+        message = getattr(choice, "message", None)
+        if message is None:
+            raise ValueError(f"choices[0] 无 message: {choice!r}")
+
+        content = getattr(message, "content", None)
+
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif hasattr(item, "text"):
+                    parts.append(str(getattr(item, "text", "") or ""))
+                elif isinstance(item, dict) and item.get("type") in (
+                    "text", "output_text"
+                ):
+                    parts.append(str(item.get("text") or ""))
+            content = "".join(parts)
+
+        if not isinstance(content, str) or not content.strip():
+            finish = getattr(choice, "finish_reason", None)
+            raise ValueError(
+                f"content 为空，finish_reason={finish!r}, "
+                f"choice={repr(choice)[:1500]}"
+            )
+        return content.strip()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"SDK 响应解析失败: {exc}")
+
+
+# ----------------------------------------------------------------------
+# 消息分类与工具
+# ----------------------------------------------------------------------
 _HISTORY_RE = re.compile(r"^\[历史弹幕\]")
 _ME_RE = re.compile(r"^\[我\]")
 _GIFT_RE = re.compile(r"^\[礼物\]")
@@ -522,18 +703,9 @@ def _truncate(text, max_len):
     return cut
 
 
-_AI_PHRASES = (
-    "作为ai", "作为 ai", "作为一个ai", "作为一个 ai",
-    "我是一个ai", "我是一个 ai", "以下是", "以下为",
-    "建议您", "请注意", "可以为您", "综上所述",
-)
-
-
-def _looks_like_ai(text):
-    low = (text or "").lower()
-    return any(phrase in low for phrase in _AI_PHRASES)
-
-
+# ----------------------------------------------------------------------
+# myinfo（B站账号信息，仍用 aiohttp）
+# ----------------------------------------------------------------------
 _MYINFO_URL = "https://api.bilibili.com/x/space/myinfo"
 _MYINFO_TTL = 1800
 _myinfo_cache = {"data": None, "ts": 0.0}
@@ -582,6 +754,7 @@ def _extract_sessdata(cfg=None):
 
 
 async def fetch_my_info(force=False, cfg=None):
+    """B站 myinfo 不走 OpenAI 协议，仍用 aiohttp。"""
     cfg = cfg or load_config()
     now = time.time()
     try:
@@ -677,22 +850,17 @@ def build_persona(cfg=None, myinfo=None):
                 + "。这些是真实的你，聊天时可以自然带出，但别刻意炫耀。"
             )
     lines.append(
-        "【硬性身份规则】你就是「依依」，不是 AI、助手或语言模型。"
-        "每条回复必须出现「依依」二字。不要自称其他名字。"
+        "【硬性身份规则】你就是「梦梦」，是依依的妹妹，"
+        "是直播间里最暖心的小棉袄，不是 AI、助手或语言模型。"
+        "「依依」是你的哥哥，不是你自己的名字。"
+        "每条回复必须出现「梦梦」二字。不要自称「依依」或其他名字。"
     )
     return "\n".join(lines)
 
 
-def _ensure_yiyi(reply, max_chars):
-    if not reply or "依依" in reply:
-        return reply
-    candidate = "依依" + reply
-    if len(candidate) <= max_chars:
-        return candidate
-    allow = max(1, max_chars - 2)
-    return "依依" + _truncate(reply, allow)
-
-
+# ----------------------------------------------------------------------
+# 房间上下文
+# ----------------------------------------------------------------------
 class _RoomContext:
     def __init__(self):
         self.chat_history = deque(maxlen=50)
@@ -705,10 +873,13 @@ class _RoomContext:
         self.hm_last_reply_ts = 0.0
 
 
+# ----------------------------------------------------------------------
+# 主管理器
+# ----------------------------------------------------------------------
 class AIReplyManager:
     HM_REPLY_COOLDOWN = 30.0
     SEND_WAIT_TIMEOUT = 30.0
-    RECENT_DANMU_LIMIT = 10
+    DEFAULT_CONTEXT_SIZE = 10
 
     # 端点连续失败后的退避：15s、30s、60s、120s、最多 300s
     CIRCUIT_BASE_SECONDS = 15.0
@@ -724,6 +895,7 @@ class AIReplyManager:
         self._queue = None
         self._ready_event = threading.Event()
         self._stop_event = threading.Event()
+        self._consumer_task = None
         self._stats = {
             "total_events": 0,
             "replies_sent": 0,
@@ -732,7 +904,12 @@ class AIReplyManager:
         }
         self._endpoint_lock = threading.RLock()
         self._endpoint_states = {}
+        # SDK 备选路径的 client 池；主路径不使用，仅 _call_endpoint_with_client 备用
+        self._clients = None
 
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
     def start(self, lives_getter=None):
         if lives_getter is not None:
             self._lives_getter = lives_getter
@@ -812,6 +989,9 @@ class AIReplyManager:
         with self._lock:
             return dict(self._stats)
 
+    # ------------------------------------------------------------------
+    # 连接测试（全部走 aiohttp）
+    # ------------------------------------------------------------------
     async def test_connection(self, cfg=None):
         cfg = cfg or load_config()
         endpoints = cfg.get("api_endpoints") or []
@@ -819,47 +999,47 @@ class AIReplyManager:
             return False, "未配置任何 API 端点"
         results = []
         all_ok = True
-        timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            for index, ep in enumerate(endpoints):
-                if not isinstance(ep, dict):
-                    results.append(f"#{index + 1}: 数据异常")
-                    all_ok = False
-                    continue
-                if not ep.get("enabled", True):
-                    results.append(f"#{index + 1}: 已禁用，跳过")
-                    continue
-                base = (ep.get("api_base") or "").rstrip("/")
-                key = ep.get("api_key") or ""
-                model = pick_model(ep)
-                tag = f"#{index + 1} ({base or '空'} · {model or '未选模型'})"
-                if not base or not key:
-                    results.append(f"{tag} ❌ 缺少 api_base 或 api_key")
-                    all_ok = False
-                    continue
-                models_ok, models = await fetch_models_from_api(
-                    base, key, timeout=15
+        for index, ep in enumerate(endpoints):
+            if not isinstance(ep, dict):
+                results.append(f"#{index + 1}: 数据异常")
+                all_ok = False
+                continue
+            if not ep.get("enabled", True):
+                results.append(f"#{index + 1}: 已禁用，跳过")
+                continue
+            base = (ep.get("api_base") or "").rstrip("/")
+            key = (ep.get("api_key") or "").strip()
+            model = pick_model(ep)
+            tag = f"#{index + 1} ({base or '空'} · {model or '未选模型'})"
+            if not base or not key:
+                results.append(f"{tag} 缺少 api_base 或 api_key")
+                all_ok = False
+                continue
+
+            models_ok, models = await fetch_models_from_api(
+                base, key, timeout=15)
+            if models_ok:
+                hint = ("模型在列表" if model in models
+                        else "模型不在 /models 列表")
+                results.append(
+                    f"{tag} /models 通过（{len(models)} 个，{hint}）"
                 )
-                if models_ok:
-                    hint = (
-                        "模型在列表" if model in models
-                        else "⚠ 模型不在 /models 列表"
-                    )
-                    results.append(
-                        f"{tag} ✅ /models 通（{len(models)} 个，{hint}）"
-                    )
-                else:
-                    results.append(f"{tag} ⚠ /models 失败: {models}")
-                ok, content = await _call_openai_chat(
-                    session, ep, "回复一个字：好", cfg
-                )
-                if ok:
-                    results.append(f"{tag} ✅ chat 通（{content[:20]}）")
-                else:
-                    results.append(f"{tag} ❌ chat 失败: {content}")
-                    all_ok = False
+            else:
+                results.append(f"{tag} /models 警告: {models}")
+
+            ok, content = await _call_chat_aiohttp(
+                ep, "回复一个字：好", cfg, timeout=30,
+            )
+            if ok:
+                results.append(f"{tag} chat 通过（{content[:20]}）")
+            else:
+                results.append(f"{tag} chat 失败: {content}")
+                all_ok = False
         return all_ok, "\n".join(results)
 
+    # ------------------------------------------------------------------
+    # 上下文
+    # ------------------------------------------------------------------
     def _get_ctx(self, room_id):
         key = str(room_id)
         with self._lock:
@@ -890,7 +1070,13 @@ class AIReplyManager:
             pass
         return None
 
-    def _build_recent_danmu_text(self, room_id, n=RECENT_DANMU_LIMIT):
+    def _build_recent_danmu_text(self, room_id, n=None):
+        if n is None:
+            n = self.DEFAULT_CONTEXT_SIZE
+        try:
+            n = max(1, int(n))
+        except (TypeError, ValueError):
+            n = self.DEFAULT_CONTEXT_SIZE
         live = self._get_live(room_id)
         if live is not None and hasattr(live, "get_recent_danmu"):
             try:
@@ -906,11 +1092,15 @@ class AIReplyManager:
         ctx = self._get_ctx(room_id)
         if ctx.chat_history:
             items = list(ctx.chat_history)[-n:]
-            return "\n".join(f"{user}: {content}" for _, user, content in items), len(items)
+            return "\n".join(
+                f"{user}: {content}" for _, user, content in items
+            ), len(items)
         return "(暂无)", 0
 
+    # ------------------------------------------------------------------
+    # 事件接入
+    # ------------------------------------------------------------------
     def _enqueue_threadsafe(self, item):
-        """从任意线程安全入队；返回是否成功。"""
         loop = self._loop
         queue = self._queue
         if not self._enabled or loop is None or queue is None:
@@ -918,7 +1108,8 @@ class AIReplyManager:
         if not loop.is_running() or self._stop_event.is_set():
             return False
         try:
-            future = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+            future = asyncio.run_coroutine_threadsafe(
+                queue.put(item), loop)
             future.result(timeout=2.0)
             return True
         except Exception as exc:
@@ -929,9 +1120,7 @@ class AIReplyManager:
         now = time.time()
         if now - ctx.hm_last_reply_ts < self.HM_REPLY_COOLDOWN:
             return
-        item = (
-            room_id, "human_machine", f"{user}: {content}", now
-        )
+        item = (room_id, "human_machine", f"{user}: {content}", now)
         if self._enqueue_threadsafe(item):
             ctx.hm_last_reply_ts = now
         else:
@@ -1008,7 +1197,10 @@ class AIReplyManager:
             return
 
         if not self._enqueue_threadsafe((room_id, kind, msg, now)):
-            log_err("AI 事件入队失败：事件循环未就绪或队列不可用", room_id=room_id)
+            log_err(
+                "AI 事件入队失败：事件循环未就绪或队列不可用",
+                room_id=room_id,
+            )
 
     def _should_reply(self, ctx, cfg):
         now = time.time()
@@ -1021,7 +1213,9 @@ class AIReplyManager:
         except (TypeError, ValueError):
             max_per_hour = 20
         try:
-            probability = min(1.0, max(0.0, float(cfg.get("reply_probability", 0.3))))
+            probability = min(
+                1.0, max(0.0, float(cfg.get("reply_probability", 0.3)))
+            )
         except (TypeError, ValueError):
             probability = 0.3
 
@@ -1034,6 +1228,9 @@ class AIReplyManager:
             return False
         return random.random() < probability
 
+    # ------------------------------------------------------------------
+    # 后台事件循环
+    # ------------------------------------------------------------------
     def _run_loop(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -1062,6 +1259,7 @@ class AIReplyManager:
                 pass
             self._loop = None
             self._queue = None
+            self._clients = None
             self._ready_event.clear()
 
     @staticmethod
@@ -1076,9 +1274,7 @@ class AIReplyManager:
         ):
             return
         try:
-            log_err(
-                f"AI asyncio: {context.get('message', '')} ({exc!r})"
-            )
+            log_err(f"AI asyncio: {context.get('message', '')} ({exc!r})")
         except Exception:
             pass
 
@@ -1100,60 +1296,138 @@ class AIReplyManager:
             except asyncio.CancelledError:
                 pass
 
-    def _endpoint_state_key(self, ep):
-        return (
-            (ep.get("api_base") or "").rstrip("/"),
-            pick_model(ep),
-        )
-
-    def _endpoint_available(self, ep):
-        key = self._endpoint_state_key(ep)
-        now = time.time()
-        with self._endpoint_lock:
-            state = self._endpoint_states.get(key)
-            if not state:
-                return True, 0.0
-            until = state.get("blocked_until", 0.0)
-            if now >= until:
-                return True, 0.0
-            return False, until - now
-
-    def _endpoint_success(self, ep):
-        key = self._endpoint_state_key(ep)
-        with self._endpoint_lock:
-            self._endpoint_states.pop(key, None)
-
-    def _endpoint_failure(self, ep, error):
-        key = self._endpoint_state_key(ep)
-        now = time.time()
-        with self._endpoint_lock:
-            state = self._endpoint_states.setdefault(
-                key, {"failures": 0, "blocked_until": 0.0}
+    # ------------------------------------------------------------------
+    # SDK 备选路径（不参与主路径）
+    # ------------------------------------------------------------------
+    def _get_client(self, ep):
+        base = (ep.get("api_base") or "").rstrip("/")
+        key = (ep.get("api_key") or "").strip()
+        cache_key = (base, key)
+        clients = self._clients
+        if clients is None:
+            clients = {}
+            self._clients = clients
+        client = clients.get(cache_key)
+        if client is None:
+            client = AsyncOpenAI(
+                base_url=base,
+                api_key=key,
+                timeout=30.0,
+                max_retries=0,
             )
-            state["failures"] += 1
-            failures = state["failures"]
-            delay = min(
-                self.CIRCUIT_MAX_SECONDS,
-                self.CIRCUIT_BASE_SECONDS * (2 ** min(failures - 1, 5)),
-            )
-            # 若错误包含 Retry-After，优先使用服务端建议的等待时间。
-            match = re.search(r"建议等待 ([0-9.]+)s", str(error))
-            if match:
+            clients[cache_key] = client
+        return client
+
+    async def _call_endpoint_with_client(self, client, ep, prompt, cfg):
+        """SDK 备选路径。主路径已改走 _call_chat_aiohttp，本方法仅供外部调用。"""
+        if not _OPENAI_AVAILABLE:
+            return False, "未安装 openai 库，SDK 备选路径不可用"
+        model = pick_model(ep)
+        if not model:
+            return False, "未选择模型"
+        try:
+            max_tokens = max(1, int(cfg.get("max_tokens", 80)))
+        except (TypeError, ValueError):
+            max_tokens = 80
+        try:
+            temperature = float(cfg.get("temperature", 0.9))
+        except (TypeError, ValueError):
+            temperature = 0.9
+
+        if _is_reasoning_model(model):
+            variants = [
+                {"max_completion_tokens": max_tokens},
+                {"max_tokens": max_tokens},
+                {},
+            ]
+        else:
+            variants = [
+                {"max_tokens": max_tokens, "temperature": temperature},
+                {"max_tokens": max_tokens},
+                {"max_completion_tokens": max_tokens},
+            ]
+
+        last_error = ""
+        for index, extra in enumerate(variants, 1):
+            body = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                **extra,
+            }
+            try:
+                resp = await client.chat.completions.create(**body)
+                return True, _extract_ai_content_sdk(resp)
+
+            except _openai.AuthenticationError:
+                return False, "HTTP 401：API Key 无效或无权限"
+            except _openai.PermissionDeniedError as exc:
+                return False, f"HTTP 403：访问被拒绝，响应={str(exc)[:500]}"
+            except _openai.RateLimitError as exc:
+                retry = ""
                 try:
-                    delay = max(delay, float(match.group(1)))
-                except ValueError:
+                    if exc.response is not None:
+                        retry = exc.response.headers.get("retry-after", "")
+                except Exception:
                     pass
-            state["blocked_until"] = now + delay
-            return failures, delay
+                seconds = _retry_after_seconds(retry)
+                suffix = (
+                    f"建议等待 {seconds:.1f}s"
+                    if seconds is not None else "未提供有效 Retry-After"
+                )
+                return False, (
+                    f"HTTP 429：端点限流，{suffix}；响应={str(exc)[:500]}"
+                )
+            except _openai.BadRequestError as exc:
+                last_error = f"HTTP 400: {str(exc)[:500]}"
+                log(
+                    f"模型参数不兼容 [{model}] "
+                    f"变体 {index}/{len(variants)}: {last_error}",
+                    "AI", show=False,
+                )
+                continue
+            except _openai.UnprocessableEntityError as exc:
+                last_error = f"HTTP 422: {str(exc)[:500]}"
+                log(
+                    f"模型参数不兼容 [{model}] "
+                    f"变体 {index}/{len(variants)}: {last_error}",
+                    "AI", show=False,
+                )
+                continue
+            except _openai.NotFoundError as exc:
+                return False, f"HTTP 404：接口不存在；响应={str(exc)[:500]}"
+            except _openai.APITimeoutError:
+                return False, "请求超时（30秒）"
+            except _openai.APIConnectionError as exc:
+                return False, f"网络请求异常: {type(exc).__name__}: {exc}"
+            except _openai.APIStatusError as exc:
+                status = getattr(exc, "status_code", "?")
+                return False, f"HTTP {status}：{str(exc)[:500]}"
+            except asyncio.CancelledError:
+                raise
+            except RecursionError:
+                return False, (
+                    "底层递归异常（openai SDK / httpx 兼容问题，"
+                    "请升级 openai 与 httpx，或换 aiohttp 直连）"
+                )
+            except Exception as exc:
+                return False, f"请求异常: {type(exc).__name__}: {exc}"
 
+        return False, last_error or "所有参数变体均失败"
+
+    # ------------------------------------------------------------------
+    # 主路径：aiohttp 直连
+    # ------------------------------------------------------------------
+    async def _call_endpoint(self, ep, prompt, cfg):
+        """主路径：直接用 aiohttp 调 /chat/completions，绕开 openai SDK。"""
+        return await _call_chat_aiohttp(ep, prompt, cfg, timeout=30)
+
+    # ------------------------------------------------------------------
+    # consumer
+    # ------------------------------------------------------------------
     async def _consumer(self):
-        timeout = aiohttp.ClientTimeout(total=30)
-        connector = aiohttp.TCPConnector(
-            limit=20, limit_per_host=5, ttl_dns_cache=300
-        )
-        async with aiohttp.ClientSession(
-            timeout=timeout, connector=connector
-        ) as session:
+        self._clients = {}
+        try:
             while not self._stop_event.is_set():
                 try:
                     item = await asyncio.wait_for(
@@ -1168,9 +1442,7 @@ class AIReplyManager:
                 try:
                     room_id, kind, msg, _timestamp = item
                     cfg = load_config()
-                    await self._process_one(
-                        session, room_id, kind, msg, cfg
-                    )
+                    await self._process_one(room_id, kind, msg, cfg)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1180,7 +1452,18 @@ class AIReplyManager:
                         self._queue.task_done()
                     except Exception:
                         pass
+        finally:
+            clients = self._clients or {}
+            self._clients = None
+            for client in clients.values():
+                try:
+                    await client.close()
+                except Exception:
+                    pass
 
+    # ------------------------------------------------------------------
+    # 发送
+    # ------------------------------------------------------------------
     async def _send_reply(self, room_id, ctx, reply):
         if not reply:
             return False
@@ -1221,7 +1504,10 @@ class AIReplyManager:
 
         send_fn = getattr(live, "send_danmu", None)
         if not callable(send_fn):
-            log_err("AI 回复失败: live 对象无 send_danmu 方法", room_id=room_id)
+            log_err(
+                "AI 回复失败: live 对象无 send_danmu 方法",
+                room_id=room_id,
+            )
             with self._lock:
                 self._stats["replies_failed"] += 1
             return False
@@ -1268,50 +1554,45 @@ class AIReplyManager:
                 self._stats["replies_failed"] += 1
             return False
 
-    async def _process_one(self, session, room_id, kind, msg, cfg):
+    # ------------------------------------------------------------------
+    # 内容处理：只 strip + 长度截断
+    # ------------------------------------------------------------------
+    def _finalize_reply(self, raw, ctx, max_chars, room_id=None, source="AI"):
+        text = (raw or "").strip()
+        if not text:
+            log(f"{source} 内容为空", "AI", show=False, room_id=room_id)
+            return ""
+        return _truncate(text, max_chars)
+
+    # ------------------------------------------------------------------
+    # 事件处理
+    # ------------------------------------------------------------------
+    async def _process_one(self, room_id, kind, msg, cfg):
         ctx = self._get_ctx(room_id)
         if kind == "human_machine":
-            await self._handle_human_machine(
-                session, room_id, ctx, msg, cfg
-            )
+            await self._handle_human_machine(room_id, ctx, msg, cfg)
             return
 
         await asyncio.sleep(random.uniform(2.0, 8.0))
-        reply = await self._generate_reply(
-            session, room_id, kind, msg, cfg
-        )
+        reply = await self._generate_reply(room_id, kind, msg, cfg)
         if not reply:
             log(
-                "AI 生成结果为空（端点失败、熔断或模型返回空）",
+                "AI 未获得可用回复（端点失败/熔断/返回空内容）",
                 "AI", show=False, room_id=room_id,
             )
             with self._lock:
                 self._stats["replies_skipped"] += 1
             return
-
-        max_chars = cfg.get("max_chars", 40)
-        reply = _ensure_yiyi(_truncate(reply, max_chars), max_chars)
-        if not reply:
-            return
-        if _looks_like_ai(reply):
-            log(f"AI 回复疑似 AI 化，丢弃: {reply}", "AI", show=False)
-            return
-        if reply in ctx.recent_replies:
-            log(f"AI 回复重复，丢弃: {reply}", "AI", show=False)
-            return
         if await self._send_reply(room_id, ctx, reply):
             log(f"AI 回复已发送: {reply}", "AI")
 
-    async def _handle_human_machine(
-        self, session, room_id, ctx, msg, cfg
-    ):
+    async def _handle_human_machine(self, room_id, ctx, msg, cfg):
         await asyncio.sleep(random.uniform(1.0, 3.0))
         max_chars = cfg.get("max_chars", 40)
         reply = ""
         try:
             reply = await self._generate_reply(
-                session, room_id, "human_machine", msg, cfg,
-                hm_hint=True,
+                room_id, "human_machine", msg, cfg, hm_hint=True,
             )
         except asyncio.CancelledError:
             raise
@@ -1319,19 +1600,17 @@ class AIReplyManager:
             log_err(f"人机 AI 生成失败: {exc}", room_id=room_id)
 
         if reply:
-            reply = _ensure_yiyi(_truncate(reply, max_chars), max_chars)
-            if (
-                reply and not _looks_like_ai(reply)
-                and reply not in ctx.recent_replies
-            ):
-                if await self._send_reply(room_id, ctx, reply):
-                    log(f"[人机-AI] {reply}", "AI")
-                    return
+            if await self._send_reply(room_id, ctx, reply):
+                log(f"[人机-AI] {reply}", "AI")
+                return
 
         reply = ""
         for _ in range(4):
-            candidate = _truncate(_HM_POOL.pick(), max_chars)
-            if candidate and candidate not in ctx.recent_replies:
+            candidate = self._finalize_reply(
+                _HM_POOL.pick(), ctx, max_chars, room_id,
+                source="人机-模板",
+            )
+            if candidate:
                 reply = candidate
                 break
         if not reply:
@@ -1340,16 +1619,20 @@ class AIReplyManager:
             log(f"[人机-模板] {reply}", "AI")
 
     async def _generate_reply(
-        self, session, room_id, kind, trigger_msg, cfg, hm_hint=False
+        self, room_id, kind, trigger_msg, cfg, hm_hint=False
     ):
         ctx = self._get_ctx(room_id)
+        try:
+            context_n = max(1, int(cfg.get("context_size", 10)))
+        except (TypeError, ValueError):
+            context_n = 10
         chat_text, n_danmu = self._build_recent_danmu_text(
-            room_id, self.RECENT_DANMU_LIMIT
+            room_id, context_n
         )
         danmu_header = (
             f"【最近 {n_danmu} 条弹幕】"
             f"（共 {n_danmu} 条，按时间正序，最新在最后；"
-            f"最多取 {self.RECENT_DANMU_LIMIT} 条）"
+            f"最多取 {context_n} 条）"
         )
         gift_lines = [gift for _, gift in list(ctx.gift_history)[-5:]]
         gift_text = "\n".join(gift_lines) if gift_lines else "(暂无)"
@@ -1362,14 +1645,17 @@ class AIReplyManager:
 
         myinfo = await fetch_my_info(cfg=cfg)
         persona = build_persona(cfg, myinfo)
-        max_chars = cfg.get("max_chars", 40)
+        try:
+            max_chars = max(5, int(cfg.get("max_chars", 40)))
+        except (TypeError, ValueError):
+            max_chars = 40
 
         hm_block = ""
         if hm_hint:
             hm_block = (
                 "★ 特殊情境：有观众说你是「人机」，在调侃你是 AI。\n"
-                "请以依依身份可爱地反驳，带一点小傲娇，更多是软萌俏皮。"
-                "不要长篇大论、不要分析、不要解释，越短越俏皮越好。\n"
+                "请以梦梦身份可爱地反驳，带一点小傲娇，更多是软萌俏皮。"
+                "可以顺带提一句你哥哥依依，但不要长篇大论、不要分析、不要解释。\n"
             )
 
         prompt = f"""{persona}
@@ -1389,15 +1675,16 @@ class AIReplyManager:
 【最近SC】
 {sc_text}
 
-请以「梦依依OVO（依依）」的口吻，针对上面的【重点分析的观众弹幕】发一条B站弹幕。要求：
-1. 严格少于 {max_chars} 个中文字符（含标点、表情）
-2. 软萌可爱为主，偶尔小傲娇；可以使用 qwq、awa、owo、>w<、UwU、♡、✿ 等颜文字
-3. 技术话题用一句俏皮话接住，不卖弄、不解释原理、不长篇大论
+请以「梦梦」（依依的妹妹、暖心小棉袄）的口吻，针对上面的【重点分析的观众弹幕】发一条B站弹幕。要求：
+1. 每次回复最多 {max_chars} 个字（含标点、表情符号），绝对不能超过 {max_chars} 字，超过就整条作废
+2. 像真人在直播间随口聊天，可以带呀、啦、诶、嘛、嘿嘿这种语气词，软萌可爱为主，偶尔小傲娇；可以用 qwq、awa、owo、>w<、UwU、♡、✿ 等颜文字
+3. 你是暖心小棉袄，优先共情、安慰、陪聊、接话；不展现技术，不报术语、不分析原理、不秀操作，技术问题就可爱地推给哥哥依依
 4. 不要提及自己是 AI，不要解释，不要分析
 5. 不要重复最近的弹幕内容
-6. 回复里必须出现「依依」二字
+6. 回复里必须出现「梦梦」二字
 7. 如果实在没什么好回复的，输出空字符串
 8. 只输出弹幕内容本身，不要任何前缀或说明
+9. 你是全世界最可爱的妹妹；「i love MengMeng～」是哥哥平时最常对你说的话，意思是「爱你梦梦」，听到会害羞，偶尔也可以自己小小声念一句
 
 直接输出弹幕内容："""
 
@@ -1415,7 +1702,8 @@ class AIReplyManager:
             available, wait_seconds = self._endpoint_available(ep)
             if not available:
                 errors.append(
-                    f"#{index}/{total} {tag} 熔断中，剩余 {wait_seconds:.1f}s"
+                    f"#{index}/{total} {tag} 熔断中，"
+                    f"剩余 {wait_seconds:.1f}s"
                 )
                 log(
                     f"AI 跳过熔断端点 #{index}/{total}: {tag} "
@@ -1426,13 +1714,12 @@ class AIReplyManager:
 
             attempted += 1
             log(
-                f"AI 调用端点 #{index}/{total}: {tag}（弹幕 {n_danmu} 条）",
+                f"AI 调用端点 #{index}/{total}: {tag}"
+                f"（弹幕 {n_danmu} 条）",
                 "AI", show=False, room_id=room_id,
             )
             started = time.time()
-            ok, content = await _call_openai_chat(
-                session, ep, prompt, cfg
-            )
+            ok, content = await self._call_endpoint(ep, prompt, cfg)
             cost_ms = int((time.time() - started) * 1000)
 
             if not ok:
@@ -1443,31 +1730,32 @@ class AIReplyManager:
                 )
                 log(
                     f"AI 端点失败 #{index}/{total}: {tag} "
-                    f"({cost_ms}ms) {content}；"
-                    f"退避 {delay:.0f}s",
+                    f"({cost_ms}ms) {content}；退避 {delay:.0f}s",
                     "AI", show=False, room_id=room_id,
                 )
                 continue
 
             self._endpoint_success(ep)
-            content = (content or "").strip()
-            content = re.sub(
-                r"^(弹幕[:：]|回复[:：]|输出[:：])\s*",
-                "", content,
-            ).strip().strip("\"'").strip()
-
-            if content:
+            finalized = self._finalize_reply(
+                content, ctx, max_chars, room_id,
+                source=f"端点 #{index}/{total} {tag}",
+            )
+            if not finalized:
+                errors.append(
+                    f"#{index}/{total} {tag} 返回空内容，尝试下一个端点"
+                )
                 log(
-                    f"AI 端点成功 #{index}/{total}: {tag} ({cost_ms}ms)",
+                    f"AI 端点 #{index}/{total} 返回空内容，"
+                    f"换下一个端点: {tag}",
                     "AI", show=False, room_id=room_id,
                 )
-                return content
+                continue
 
-            # 正常解析函数不会返回空字符串；保留防御分支。
-            failures, delay = self._endpoint_failure(ep, "返回空内容")
-            errors.append(
-                f"#{index}/{total} {tag} 返回空内容，退避 {delay:.0f}s"
+            log(
+                f"AI 端点成功 #{index}/{total}: {tag} ({cost_ms}ms)",
+                "AI", show=False, room_id=room_id,
             )
+            return finalized
 
         if errors:
             log_err(
@@ -1480,6 +1768,54 @@ class AIReplyManager:
                 "AI", show=False, room_id=room_id,
             )
         return ""
+
+    # ------------------------------------------------------------------
+    # 端点熔断
+    # ------------------------------------------------------------------
+    def _endpoint_state_key(self, ep):
+        return (
+            (ep.get("api_base") or "").rstrip("/"),
+            pick_model(ep),
+        )
+
+    def _endpoint_available(self, ep):
+        key = self._endpoint_state_key(ep)
+        now = time.time()
+        with self._endpoint_lock:
+            state = self._endpoint_states.get(key)
+            if not state:
+                return True, 0.0
+            until = state.get("blocked_until", 0.0)
+            if now >= until:
+                return True, 0.0
+            return False, until - now
+
+    def _endpoint_success(self, ep):
+        key = self._endpoint_state_key(ep)
+        with self._endpoint_lock:
+            self._endpoint_states.pop(key, None)
+
+    def _endpoint_failure(self, ep, error):
+        key = self._endpoint_state_key(ep)
+        now = time.time()
+        with self._endpoint_lock:
+            state = self._endpoint_states.setdefault(
+                key, {"failures": 0, "blocked_until": 0.0}
+            )
+            state["failures"] += 1
+            failures = state["failures"]
+            delay = min(
+                self.CIRCUIT_MAX_SECONDS,
+                self.CIRCUIT_BASE_SECONDS * (2 ** min(failures - 1, 5)),
+            )
+            match = re.search(r"建议等待 ([0-9.]+)s", str(error))
+            if match:
+                try:
+                    delay = max(delay, float(match.group(1)))
+                except ValueError:
+                    pass
+            state["blocked_until"] = now + delay
+            return failures, delay
 
 
 ai_reply_manager = AIReplyManager()
